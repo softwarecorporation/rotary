@@ -2021,6 +2021,17 @@ impl Agent {
                                 if let Some(warning) = warning {
                                     messages.push(Message::user(warning));
                                 }
+                                let remaining = self.max_tool_iterations - iteration;
+                                if self.feedback.is_some() && remaining <= 10 {
+                                    let guidance = if remaining == 1 {
+                                        "This is the final response. Report verified results and unfinished work without calling tools."
+                                    } else {
+                                        "Prioritize requested deliverables and verification. Reserve the last response for the user."
+                                    };
+                                    messages.push(Message::user(format!(
+                                        "[engine budget] Model responses left, including this one: {remaining}. {guidance}"
+                                    )));
+                                }
                                 self.audit_prompt(&messages, &system, &tool_definitions);
                             }
                             let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
@@ -5325,6 +5336,24 @@ mod tests {
                 )])))
             }
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn feedback_counts_down_to_final_reply_without_persisting_budget() {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut agent = Agent::new();
+        agent.set_feedback_enabled(true);
+        agent.max_tool_iterations = 2;
+        agent.set_provider(Arc::new(TodoOverlayProvider {
+            requests: Arc::clone(&requests),
+        }));
+        agent.prompt("finish the task").await.unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].last().unwrap().content.contains("this one: 2."));
+        assert!(requests[1].last().unwrap().content.contains("this one: 1. This is the final response"));
+        assert!(agent.request_messages().iter().all(|m| !m.content.contains("[engine budget]")));
     }
 
     #[cfg(feature = "providers")]
