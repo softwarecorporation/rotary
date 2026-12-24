@@ -5,7 +5,6 @@ use praefectus::{
     NativeExecutor, SafetyClass, SignedAuthority, TargetRef, Terminal, VerificationPolicy,
     PROTOCOL_VERSION,
 };
-use rand_core::OsRng;
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,7 +25,9 @@ impl ComputerUseBridge {
     }
 
     pub fn new() -> Result<Self, String> {
-        let signer = SigningKey::generate(&mut OsRng);
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+        let signer = SigningKey::from_bytes(&seed);
         let verifier = Ed25519AuthorityVerifier::new([(
             "rx4".to_string(),
             "computer-use".to_string(),
