@@ -665,7 +665,9 @@ fn process_group_stopped(pid: u32, table: &str) -> Result<bool, String> {
             .and_then(|group| group.parse::<u32>().ok())
             .ok_or("invalid process group observation")?;
         let state = fields.next().ok_or("missing process state observation")?;
-        if group == pid && !state.starts_with('Z') {
+        // procps marks multithreaded processes with `l`. A zombie leader
+        // does not mean its remaining threads have exited.
+        if group == pid && (!state.starts_with('Z') || state.contains('l')) {
             return Ok(false);
         }
     }
@@ -1217,7 +1219,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_and_kernel_exit_states_are_unsettled_and_zombies_do_not_execute() {
-        for state in ["R", "S", "?E"] {
+        for state in ["R", "S", "?E", "Zl", "Zsl+"] {
             assert!(!process_group_stopped(42, &format!("42 {state}\n")).unwrap());
         }
         assert!(process_group_stopped(42, "42 Z\n").unwrap());
