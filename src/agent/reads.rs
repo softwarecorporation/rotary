@@ -72,6 +72,9 @@ impl ReadTracker {
     }
 
     pub(super) fn retain_visible(&self, messages: &[super::Message]) {
+        if self.0.lock().is_empty() {
+            return;
+        }
         let visible: HashSet<_> = messages
             .iter()
             .filter_map(|m| {
@@ -415,7 +418,8 @@ mod tests {
 
     #[tokio::test]
     async fn completed_background_read_requires_delivery_not_placeholder() {
-        let (_dir, mut agent) = fixture();
+        let (dir, mut agent) = fixture();
+        std::fs::write(dir.path().join("a"), "[planning] three").unwrap();
         agent.set_read_tracking_enabled(true);
         agent.async_tools.sync_window = std::time::Duration::ZERO;
         let read = agent.tools.remove("read").unwrap();
@@ -452,11 +456,11 @@ mod tests {
         assert!(finished.1.content.contains("three"));
         assert!(run(&agent, "write", WRITE).await.is_error);
         agent.deliver_background_result(&ctx, finished);
-        agent
-            .reads
-            .as_ref()
-            .unwrap()
-            .retain_visible(&agent.request_messages());
+        agent.wipe_recorded_planning_tokens();
+        assert!(agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content.contains("[planning] three")));
         assert!(!run(&agent, "write", WRITE).await.is_error);
     }
 
@@ -625,6 +629,20 @@ mod tests {
             .await;
         assert!(!result.is_error && result.spill.is_none());
         agent.record_message(Message::tool(id, result.content));
+    }
+
+    #[tokio::test]
+    async fn missing_read_below_compaction_threshold_requires_fresh_read() {
+        let (_dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        record_inline(&agent, "read", "read", READ).await;
+        agent
+            .session
+            .write()
+            .replace_messages(&[Message::user("next")]);
+        assert_eq!(agent.request_messages(), [Message::user("next")]);
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", READ).await.content.contains("three"));
     }
 
     #[tokio::test]

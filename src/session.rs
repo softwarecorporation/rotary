@@ -148,8 +148,13 @@ impl Session {
     }
 
     pub fn wipe_planning_tokens(&mut self) {
-        self.entries
-            .retain(|entry| !crate::agent::is_planning_content(&entry.content));
+        self.entries.retain_mut(|entry| {
+            crate::agent::retain_after_plan_approval(
+                entry.role,
+                &mut entry.content,
+                &entry.tool_calls,
+            )
+        });
         let ids: std::collections::HashSet<u64> =
             self.entries.iter().map(|entry| entry.id).collect();
         let mut prev: Option<u64> = None;

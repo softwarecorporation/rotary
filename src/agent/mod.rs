@@ -338,7 +338,20 @@ pub fn is_planning_content(content: &str) -> bool {
 }
 
 pub fn wipe_planning_tokens(messages: &mut Vec<Message>) {
-    messages.retain(|m| !is_planning_content(&m.content));
+    messages.retain_mut(|m| retain_after_plan_approval(m.role, &mut m.content, &m.tool_calls));
+}
+
+// Only assistant prose is a plan. A call must survive to pair with its result.
+pub(crate) fn retain_after_plan_approval(
+    role: Role,
+    content: &mut String,
+    calls: &[ToolCall],
+) -> bool {
+    if role != Role::Assistant || !is_planning_content(content) {
+        return true;
+    }
+    content.clear();
+    !calls.is_empty()
 }
 
 pub type Subscriber = Arc<dyn Fn(&Event) + Send + Sync>;
@@ -1523,17 +1536,16 @@ impl Agent {
         let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
         let config = self.compaction_config();
-        if tokens >= config.trigger_threshold {
-            let projection = project_compact(&msgs, &config);
-            if projection.step != crate::compaction::ProjectionStep::None {
-                if let Some(reads) = &self.reads {
-                    reads.retain_visible(&projection.messages);
-                }
-            }
-            projection.messages
+        let messages = if tokens >= config.trigger_threshold {
+            project_compact(&msgs, &config).messages
         } else {
             msgs
+        };
+        // History can change even when the request doesn't need compaction.
+        if let Some(reads) = &self.reads {
+            reads.retain_visible(&messages);
         }
+        messages
     }
 
     /// Add request-only engine state as a suffix of a cloned transcript.
@@ -6173,6 +6185,44 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn plan_approval_preserves_prior_read_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "[planning] file contents").unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_policy(Policy::full_access());
+        agent.set_read_tracking_enabled(true);
+        agent.set_plan_approver(Arc::new(crate::permissions::AlwaysApprovePlan));
+        agent.async_tools.enabled = false;
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for (name, arguments) in [("read", r#"{"path":"a"}"#), ("ls", r#"{"path":"."}"#)] {
+            agent.set_provider(Arc::new(AsyncTurnProvider {
+                call: ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+                rounds: Arc::new(AtomicUsize::new(0)),
+                seen: seen.clone(),
+            }));
+            agent.prompt(name).await.unwrap();
+            assert!(
+                seen.lock()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .any(|body| body.contains("[planning] file contents")),
+                "read missing after {name}"
+            );
+        }
+        assert_eq!(agent.request_messages(), *agent.messages.read());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn approved_plan_wipes_planning_from_session() {
         let (mut agent, _, _) = looping_agent(1);
         agent.set_provider(Arc::new(PlanningRepeatingProvider {
@@ -6181,6 +6231,13 @@ mod tests {
         }));
         agent.set_plan_approver(Arc::new(crate::permissions::AlwaysApprovePlan));
         agent.prompt("go").await.unwrap();
+        let history = agent.request_messages();
+        assert!(history.windows(2).any(|pair| {
+            pair[0].role == Role::Assistant
+                && pair[0].content.is_empty()
+                && pair[0].tool_calls.iter().any(|call| call.id == "call_1")
+                && pair[1].tool_call_id.as_deref() == Some("call_1")
+        }));
         assert!(
             agent
                 .request_messages()
