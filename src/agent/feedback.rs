@@ -165,19 +165,17 @@ enum Kind {
 fn script_started(program: &str, script: &str, output: &str) -> bool {
     let prefix = &output.as_bytes()[..output.len().min(MAX_BYTES)];
     let prefix = String::from_utf8_lossy(prefix);
-    let mut lines = prefix.lines().map(str::trim).peekable();
+    let mut lines = prefix.lines().map(str::trim);
     if matches!(program, "yarn" | "bun") {
-        return lines.any(|line| line.starts_with("$ "));
+        return lines.find_map(|line| line.strip_prefix("$ ")).is_some_and(|cmd| runs_check(cmd, script));
     }
     // npm and pnpm print the lifecycle name followed by the command they launch.
     while let Some(line) = lines.next() {
         if let Some(header) = line.strip_prefix("> ") {
             let mut fields = header.split_whitespace();
             let package_or_script = fields.next();
-            if (package_or_script == Some(script) || fields.next() == Some(script))
-                && lines.peek().is_some_and(|line| line.starts_with("> "))
-            {
-                return true;
+            if package_or_script == Some(script) || fields.next() == Some(script) {
+                return lines.next().and_then(|line| line.strip_prefix("> ")).is_some_and(|cmd| runs_check(cmd, script));
             }
         }
     }
@@ -185,12 +183,23 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
+fn runs_check(command: &str, script: &str) -> bool {
+    matches!((script, classify_command(command, None)),
+        ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build)))
+}
+
+#[cfg(feature = "builtin-tools")]
 fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
+    classify_command(command, Some((exit, output)))
+}
+
+#[cfg(feature = "builtin-tools")]
+fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
-    if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\']) {
+    if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
         return None;
     }
-    let mut words = command.split_whitespace().skip_while(|s| s.contains('='));
+    let mut words = command.split_whitespace().skip_while(|s| s.starts_with("PATH=") || s.starts_with("npm_config_if_present="));
     let program = words.next()?;
     // A successful compile, collection or dry run says nothing about test execution.
     if words.clone().any(|word| {
@@ -234,6 +243,7 @@ fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
     }
     // Make targets are project-defined and inherited MAKEFLAGS can silently skip recipes.
     match (program, words.next(), words.next()) {
+        ("tsc", None | Some("--noEmit"), None) if package.is_none() => Some(Kind::Build),
         ("cargo" | "go", Some("build" | "check" | "clippy"), _) => Some(Kind::Build),
         ("npm" | "pnpm" | "yarn", Some(script @ "test"), _)
         | (
@@ -242,6 +252,7 @@ fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
             Some(script @ ("build" | "typecheck" | "test")),
         ) => {
             // Inherited config can make a missing script exit zero without running anything.
+            let (exit, output) = package?;
             if exit == 0 && !script_started(program, script, output) {
                 return None;
             }
@@ -554,6 +565,7 @@ mod tests {
             "cargo build --dry-run",
             "python3 -m pytest --collect-only",
             "pytest --co",
+            "PYTEST_ADDOPTS=--version pytest",
             "jest --listTests",
             "npm test -- --showConfig",
             "npm run build --if-present",
@@ -594,6 +606,9 @@ mod tests {
 
     #[test]
     fn successful_package_scripts_need_execution_evidence() {
+        for script in ["jest --listTests", "echo ok", "vitest list", "npm test", "pytest --collect-only"] {
+            assert!(classify("npm test", 0, &format!("> app@1 test\n> {script}")).is_none());
+        }
         for output in [
             "",
             "(no output)",

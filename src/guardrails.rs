@@ -386,10 +386,11 @@ pub fn reclassify_effect(name: &str, args: &str, registered: ToolEffect) -> Tool
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(args) {
             if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
                 let first = cmd.split_whitespace().next().unwrap_or("");
-                if matches!(
-                    first,
-                    "cat" | "ls" | "head" | "tail" | "pwd" | "echo" | "rg" | "grep" | "find"
-                ) {
+                // A read-like first word says nothing about a second command,
+                // redirection, shell expansion, or a find/rg subprocess.
+                if matches!(first, "cat" | "ls" | "head" | "tail" | "pwd" | "echo" | "grep")
+                    && cmd.bytes().all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+                {
                     return ToolEffect::Read;
                 }
                 return ToolEffect::Process;
@@ -861,6 +862,14 @@ mod tests {
     fn recover_empty_turn_retry_before_halt() {
         assert_eq!(recover_empty_turn(2, 5), RecoveryAction::Retry);
         assert!(matches!(recover_empty_turn(4, 5), RecoveryAction::Halt(_)));
+    }
+
+    #[test]
+    fn shell_side_effects_cannot_hedge_past_a_later_check() {
+        for cmd in ["echo ok && slow-generator", "cat x > y", "ls\nbuild", "echo $(build)", "find . -delete", "rg --pre build x"] {
+            let args = serde_json::json!({"command":cmd}).to_string();
+            assert_eq!(reclassify_effect("bash", &args, ToolEffect::Process), ToolEffect::Process, "{cmd}");
+        }
     }
 
     #[test]
