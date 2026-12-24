@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) const NAME: &str = "mcp__discover";
 const PAGE: usize = 20;
 
+pub(super) fn is_synthetic(tools: &ToolRegistry, name: &str) -> bool {
+    name == NAME && !tools.contains(NAME)
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     loaded: RwLock<HashMap<String, uuid::Uuid>>,
@@ -129,12 +133,6 @@ impl Discovery {
         call: &ToolCall,
     ) -> ToolResult {
         let allowed = scope_filter(scope, dispatch, extra);
-        if !allowed(NAME) {
-            return ToolResult::err(
-                &call.id,
-                format!("tool not in scope {}: {NAME}", scope.name()),
-            );
-        }
         let Ok(request) = serde_json::from_str::<Request>(&call.arguments) else {
             return ToolResult::err(
                 &call.id,
@@ -319,6 +317,23 @@ mod tests {
         let requests = recorder.requests.lock();
         assert_eq!(names(&requests[0].0), ["read", "write"]);
         assert!(requests[1].1.contains("not in scope"));
+    }
+
+    #[tokio::test]
+    async fn public_plan_rejects_discovery_before_asking_for_approval() {
+        struct NoPrompt;
+        impl crate::permissions::Approver for NoPrompt {
+            fn approve(&self, _: &ToolCall) -> Decision {
+                panic!("hidden discovery must not ask for approval")
+            }
+        }
+        let (mut agent, recorder) = setup(vec![(NAME, json!({}))]);
+        agent.scope = Scope::Plan;
+        agent.set_policy(Policy::workspace_write());
+        agent.set_approver(Arc::new(NoPrompt));
+        agent.set_progressive_mcp(true);
+        agent.prompt("plan").await.unwrap();
+        assert!(recorder.requests.lock()[1].1.contains("not in scope"));
     }
 
     #[tokio::test]
