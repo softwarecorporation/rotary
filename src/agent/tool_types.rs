@@ -19,7 +19,7 @@ pub fn normalize_tool_name(name: &str) -> &str {
         "run_command" | "bash" => "bash",
         "find_files" | "find" => "find",
         "code_intel" | "grep" => "grep",
-        "hashline_edit" | "search_replace" | "edit" => "edit",
+        "search_replace" => "edit",
         "apply_patch" => "apply_patch",
         "spawn_agent" | "agent" => "spawn_agent",
         "web_fetch" | "fetch" | "fetch_url" => "web_fetch",

@@ -366,7 +366,8 @@ impl Provider for OpenAIProvider {
         } else {
             "chat/completions"
         };
-        let anthropic_effort = reasoning_effort.filter(|_| self.provider_id == "anthropic");
+        let anthropic_effort = reasoning_effort
+            .filter(|_| self.provider_id == "anthropic" && body.get("thinking").is_some());
         let mut adaptive =
             anthropic_effort.is_some() && self.adaptive_thinking_models.contains_key(model);
         if let Some(effort) = anthropic_effort.filter(|_| adaptive) {
@@ -403,31 +404,64 @@ impl Provider for OpenAIProvider {
 
         let byte_stream = response.bytes_stream();
         let sse_stream = eventsource_stream::Eventsource::eventsource(byte_stream);
-        let provider_id = self.provider_id.clone();
-
-        use futures::StreamExt;
-        let mapped = sse_stream
-            .scan(StreamState::default(), move |state, event_result| {
-                let result = match event_result {
-                    Ok(event) if event.data == "[DONE]" => vec![Ok(StreamEvent::Done)],
-                    Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
-                        Ok(json) => parse_sse_events(&json, &provider_id, state),
-                        Err(e) => {
-                            debug!(
-                                "sse parse error: {e} (data: {})",
-                                &event.data[..event.data.len().min(200)]
-                            );
-                            Vec::new()
-                        }
-                    },
-                    Err(e) => vec![Err(ProviderError::Stream(e.to_string()))],
-                };
-                std::future::ready(Some(result))
-            })
-            .flat_map(futures::stream::iter);
-
-        Ok(Box::new(Box::pin(mapped)))
+        Ok(provider_events(sse_stream, self.provider_id.clone()))
     }
+}
+
+#[cfg(feature = "providers")]
+fn provider_events<E: std::fmt::Display + Send + 'static>(
+    sse_stream: impl futures::Stream<Item = Result<eventsource_stream::Event, E>>
+        + Send
+        + Unpin
+        + 'static,
+    provider_id: String,
+) -> StreamResult {
+    use futures::{stream, StreamExt};
+    use tokio::time::{timeout_at, Instant};
+
+    let initial = Some((sse_stream, provider_id, StreamState::default()));
+    let mapped = stream::unfold(initial, |next| async move {
+        let (mut sse, provider_id, mut state) = next?;
+        let mut events = Vec::new();
+        if let Some(terminal) = state.pending_terminal.take() {
+            // A missing or stalled usage trailer must not change the choice's outcome.
+            let deadline = Instant::now() + std::time::Duration::from_secs(1);
+            while Instant::now() < deadline {
+                let Ok(Some(Ok(event))) = timeout_at(deadline, sse.next()).await else {
+                    break;
+                };
+                if event.data == "[DONE]" {
+                    break;
+                }
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) {
+                    if let Some(usage) = json.get("usage").and_then(parse_token_usage) {
+                        events.push(Ok(StreamEvent::Usage(usage)));
+                        break;
+                    }
+                }
+            }
+            events.push(terminal);
+            return Some((events, None));
+        }
+        let Some(next) = sse.next().await else {
+            return (provider_id == "openai").then(|| {
+                let error = ProviderError::Stream("unexpected EOF before completion".into());
+                (vec![Err(error)], None)
+            });
+        };
+        match next {
+            Ok(event) if event.data == "[DONE]" => events.push(Ok(StreamEvent::Done)),
+            Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
+                Ok(json) => events = parse_sse_events(&json, &provider_id, &mut state),
+                Err(e) => debug!("sse parse error: {e}"),
+            },
+            Err(e) => events.push(Err(ProviderError::Stream(e.to_string()))),
+        }
+        let done = matches!(events.last(), Some(Ok(StreamEvent::Done) | Err(_)));
+        Some((events, (!done).then_some((sse, provider_id, state))))
+    })
+    .flat_map(stream::iter);
+    Box::new(Box::pin(mapped))
 }
 
 #[cfg(feature = "providers")]
@@ -590,6 +624,7 @@ fn anthropic_request(
     }
     if let Some(effort) = reasoning_effort {
         let budget = match effort {
+            "none" => return body,
             "low" => 1_024,
             "medium" => 4_096,
             "high" => 8_192,
@@ -607,6 +642,7 @@ fn anthropic_request(
 struct StreamState {
     tool_calls: BTreeMap<usize, ToolCall>,
     usage: crate::cost::TokenUsage,
+    pending_terminal: Option<Result<StreamEvent, ProviderError>>,
 }
 
 #[cfg(feature = "providers")]
@@ -625,7 +661,8 @@ fn parse_sse_events(
     // dropped the tool calls and stalled the agent loop.
     let mut events = Vec::new();
 
-    if let Some(usage) = json.get("usage").and_then(parse_token_usage) {
+    let usage = json.get("usage").and_then(parse_token_usage);
+    if let Some(usage) = usage {
         events.push(Ok(StreamEvent::Usage(usage)));
     }
 
@@ -674,9 +711,6 @@ fn parse_sse_events(
     let finish = json["choices"][0]
         .get("finish_reason")
         .and_then(|f| f.as_str());
-    if matches!(finish, Some("stop")) {
-        events.push(Ok(StreamEvent::Done));
-    }
     if matches!(finish, Some("tool_calls")) {
         events.extend(
             state
@@ -685,6 +719,20 @@ fn parse_sse_events(
                 .into_values()
                 .map(|call| Ok(StreamEvent::ToolCall(call))),
         );
+    }
+    let terminal = match finish {
+        Some(reason @ ("length" | "content_filter")) => Err(ProviderError::Api(format!(
+            "incomplete response: finish_reason={reason}"
+        ))),
+        Some("stop") => Ok(StreamEvent::Done),
+        Some("tool_calls") if provider_id == "openai" => Ok(StreamEvent::Done),
+        _ => return events,
+    };
+    // Compatible providers can also send a usage trailer after truncation.
+    if usage.is_none() && (provider_id == "openai" || terminal.is_err()) {
+        state.pending_terminal = Some(terminal);
+    } else {
+        events.push(terminal);
     }
 
     events
@@ -957,6 +1005,130 @@ mod tests {
     }
 
     #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_partial_text_does_not_complete_on_truncation_or_eof() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        for reason in ["length", "content_filter", ""] {
+            let mut body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".to_owned();
+            if !reason.is_empty() {
+                let end = serde_json::json!({"choices":[{"finish_reason":reason}]});
+                body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+            }
+            let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
+            let mut events = provider_events(sse, "openai".into());
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(StreamEvent::Delta(_)))
+            ));
+            let Some(Err(error)) = events.next().await else {
+                panic!("accepted incomplete response: {reason}");
+            };
+            assert_eq!(error.is_transient(), reason.is_empty());
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn incomplete_response_delivers_usage_once_before_error() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let usage = serde_json::json!({"prompt_tokens":321,"completion_tokens":17});
+        for reason in ["length", "content_filter"] {
+            for (provider, inline) in [("openai", false), ("openai", true), ("openrouter", false)] {
+                let end = serde_json::json!({
+                    "choices":[{"finish_reason":reason}], "usage":inline.then_some(&usage)
+                });
+                let trailer = serde_json::json!({"choices":[],"usage":usage});
+                let body = format!("data: {end}\n\ndata: {trailer}\n\ndata: [DONE]\n\n");
+                let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
+                let mut events = provider_events(sse, provider.into());
+                let Some(Ok(StreamEvent::Usage(tokens))) = events.next().await else {
+                    panic!("missing usage before {reason} error (inline={inline})");
+                };
+                assert_eq!((tokens.input_tokens, tokens.output_tokens), (321, 17));
+                assert!(
+                    matches!(events.next().await, Some(Err(ProviderError::Api(message)))
+                    if message == format!("incomplete response: finish_reason={reason}"))
+                );
+                assert!(events.next().await.is_none());
+            }
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_stop_delivers_usage_before_done() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2860,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let mut events = provider_events(sse, "openai".into());
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Delta(text))) if text == "pong")
+        );
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Usage(usage))) if usage.input_tokens == 2860)
+        );
+        assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(events.next().await.is_none());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test(start_paused = true)]
+    async fn only_openai_waits_for_missing_usage_and_wait_is_bounded() {
+        use eventsource_stream::Eventsource;
+        use futures::{stream, StreamExt};
+        use tokio::time::{timeout, Duration, Instant};
+
+        for provider in ["custom", "openai"] {
+            let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+            let sse = stream::iter([Ok::<_, std::io::Error>(stop)])
+                .chain(stream::pending())
+                .eventsource();
+            let mut events = provider_events(sse, provider.into());
+            let start = Instant::now();
+            let event = timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap();
+            assert!(matches!(event, Some(Ok(StreamEvent::Done))));
+            assert_eq!(start.elapsed().is_zero(), provider == "custom");
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_tool_call_precedes_usage_trailer() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let mut events = provider_events(sse, "openai".into());
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::ToolCall(call))) if call.id == "call_1" && call.name == "ls" && call.arguments == "{}")
+        );
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Usage(usage))) if usage.input_tokens == 42)
+        );
+        assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(events.next().await.is_none());
+    }
+
+    #[cfg(feature = "providers")]
     #[test]
     fn parses_openai_usage_chunk() {
         let mut state = StreamState::default();
@@ -1086,6 +1258,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(feature = "providers")]
+    #[test]
+    fn anthropic_none_effort_omits_thinking_and_keeps_default_token_limit() {
+        let body = anthropic_request(
+            &[Message::user("hello")],
+            &None,
+            "claude-sonnet-4",
+            &[],
+            Some("none"),
+            &crate::prompt_cache::PromptCacheConfig::disabled(),
+        );
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 8192);
     }
 
     #[cfg(feature = "providers")]
@@ -1294,6 +1481,7 @@ mod tests {
                 (200, DONE.into()),
                 (200, DONE.into()),
                 (200, DONE.into()),
+                (200, DONE.into()),
             ])
             .await;
             let provider = server.provider("anthropic");
@@ -1308,6 +1496,7 @@ mod tests {
                 .unwrap();
             call(&provider, "other-model", Some("high")).await.unwrap();
             call(&provider, "opaque-model", None).await.unwrap();
+            call(&provider, "opaque-model", Some("none")).await.unwrap();
             let mut adaptive = legacy("opaque-model", 16384);
             adaptive["thinking"] = serde_json::json!({"type": "adaptive"});
             adaptive["output_config"] = serde_json::json!({"effort": "xhigh"});
@@ -1325,6 +1514,7 @@ mod tests {
                     adaptive,
                     subsequent,
                     legacy("other-model", 8192),
+                    no_effort.clone(),
                     no_effort,
                 ]
             );
