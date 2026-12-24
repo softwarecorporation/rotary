@@ -169,6 +169,8 @@ pub struct ToolContext {
     /// Last hashline read per path. `hashline_edit` fail-closes without a match.
     pub hashline_sight: Arc<parking_lot::RwLock<crate::hashline::HashlineSight>>,
     pub snapshots: Option<Arc<parking_lot::RwLock<crate::snapshot::SnapshotStore>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) checkpoint: Option<super::file_checkpoint::Turn>,
     pub versions: Option<Arc<parking_lot::RwLock<crate::snapshot::FileVersionGuard>>>,
     pub hunk_log: Option<Arc<parking_lot::RwLock<crate::hashline::HunkLog>>>,
     pub worktree_claim: Option<crate::permissions::WorktreeClaim>,
@@ -228,6 +230,8 @@ impl ToolContext {
                 crate::hashline::HashlineSight::new(),
             )),
             snapshots: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            checkpoint: None,
             versions: None,
             hunk_log: None,
             worktree_claim: None,
