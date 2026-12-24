@@ -122,6 +122,7 @@ pub(super) async fn write_file(
     tokio::fs::write(full, next).await
     };
     write.await?;
+    ctx.capture_edit(full, next);
     if let Some(reads) = tracker {
         reads.forget(full);
     }
@@ -634,6 +635,7 @@ async fn run_bash_with_retry(
             ));
         }
         let result = format_output(stdout_buf, stderr_buf, exit_code);
+        ctx.capture_verification(&command, &working_dir, exit_code, &result);
         return Ok(result);
     }
     Err(format!(

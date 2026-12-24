@@ -251,6 +251,7 @@ impl Agent {
         if apply {
             if !plan.is_empty() {
                 self.clear_reads();
+                self.invalidate_verification("file restore");
             }
             let mut applied: Vec<(&Path, &Change)> = Vec::new();
             if !plan.is_empty() {

@@ -35,7 +35,7 @@ computer-use = ["native", "dep:ed25519-dalek", "dep:hex", "dep:getrandom", "dep:
 # Native loop uses JoinSet/timers; IPC adds net/process extras.
 ipc = ["native", "tokio/net", "tokio/io-util", "tokio/sync", "tokio/process", "tokio/rt-multi-thread", "dep:subtle"]
 providers = ["native", "dep:reqwest", "reqwest/json", "reqwest/rustls-tls", "dep:eventsource-stream", "dep:futures"]
-builtin-tools = ["native", "dep:regex", "tokio/process"]
+builtin-tools = ["native", "dep:regex", "tokio/process", "dep:tree-sitter", "dep:tree-sitter-rust"]
 memory = ["native", "dep:rusqlite"]
 mcp = ["native", "tokio/process", "tokio/io-util", "tokio/sync", "dep:reqwest", "reqwest/json", "reqwest/rustls-tls", "dep:futures"]
 sqlite-sessions = ["native", "dep:rusqlite"]
@@ -79,6 +79,8 @@ reqwest = { version = "0.12", features = ["json", "stream", "blocking"], default
 eventsource-stream = { version = "0.2", optional = true }
 futures = { version = "0.3", optional = true }
 regex = { version = "1", optional = true }
+tree-sitter = { version = "0.26", optional = true }
+tree-sitter-rust = { version = "0.24", optional = true }
 fff-search = { version = "=0.10.2-nightly.1eb913e", optional = true }
 
 # Optional — sandboxed LuaJIT for the `script` tool
