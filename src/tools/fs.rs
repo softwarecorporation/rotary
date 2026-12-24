@@ -1,4 +1,5 @@
 use super::common::{parse_num_field, parse_str_field, resolve_path};
+use crate::agent::reads::ReadRange;
 use crate::agent::{ToolContext, ToolFuture, ToolResult};
 use std::sync::Arc;
 use tracing::debug;
@@ -62,9 +63,14 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
                     }
                     let mut output = tagged.text;
                     if let Some(reads) = &ctx.reads {
-                        let complete =
-                            offset == 0 && tagged.visible.allows_range(1, tagged.line_count);
-                        reads.observe(&full, &content, None, complete, force, &mut output);
+                        reads.observe(
+                            &full,
+                            &content,
+                            ReadRange::Tagged { offset, limit },
+                            tagged.visible.line_numbers(tagged.line_count),
+                            force,
+                            &mut output,
+                        );
                     }
                     return ToolResult::ok("read", output);
                 }
@@ -79,12 +85,11 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
                     out = "(empty file)".to_string();
                 }
                 if let Some(reads) = &ctx.reads {
-                    let complete = offset == 0 && end == lines.len();
                     reads.observe(
                         &full,
                         &content,
-                        Some((start, end)),
-                        complete,
+                        ReadRange::Plain { start, end },
+                        (start + 1)..=end,
                         force,
                         &mut out,
                     );

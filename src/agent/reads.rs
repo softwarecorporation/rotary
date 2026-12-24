@@ -1,5 +1,5 @@
-//! Per-context observations. Never cache file contents or infer a full read
-//! from a collection of partial reads.
+//! Per-context observations. Only inline lines of the same file revision
+//! contribute to overwrite coverage, independently of repeat suppression.
 use crate::snapshot::digest_bytes;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
@@ -12,8 +12,15 @@ pub(crate) struct ReadTracker(Mutex<BTreeMap<PathBuf, Observation>>);
 struct Observation {
     digest: String,
     len: u64,
-    full: bool,
-    plain_ranges: HashSet<(usize, usize)>,
+    line_count: usize,
+    seen_lines: HashSet<usize>,
+    ranges: HashSet<ReadRange>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) enum ReadRange {
+    Plain { start: usize, end: usize },
+    Tagged { offset: usize, limit: usize },
 }
 
 impl ReadTracker {
@@ -29,8 +36,8 @@ impl ReadTracker {
         &self,
         path: &Path,
         content: &str,
-        plain_range: Option<(usize, usize)>,
-        full: bool,
+        range: ReadRange,
+        visible: impl Iterator<Item = usize>,
         force: bool,
         output: &mut String,
     ) {
@@ -46,6 +53,7 @@ impl ReadTracker {
             *file = Observation {
                 digest,
                 len: content.len() as u64,
+                line_count: content.lines().count(),
                 ..Observation::default()
             };
         }
@@ -53,12 +61,18 @@ impl ReadTracker {
         if output.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES {
             return;
         }
-        file.full |= full;
-        if let Some(range) = plain_range {
-            if !file.plain_ranges.insert(range) && !force {
-                *output = "Unchanged since previous read of this range. Use force=true to show content again.".into();
-            }
+        // Consume the key on elision so a third request always restores the body.
+        if !force && file.ranges.remove(&range) {
+            let header_len = match range {
+                ReadRange::Plain { .. } => 0,
+                ReadRange::Tagged { .. } => output.find('\n').map_or(0, |i| i + 1),
+            };
+            output.truncate(header_len);
+            output.push_str("Unchanged since previous read of this range. Repeat or use force=true to show content again.");
+            return;
         }
+        file.ranges.insert(range);
+        file.seen_lines.extend(visible);
     }
 
     /// Create exclusively or check and overwrite through the same handle so
@@ -71,14 +85,14 @@ impl ReadTracker {
             .0
             .lock()
             .get(path)
-            .filter(|f| f.full)
+            .filter(|f| f.seen_lines.len() == f.line_count)
             .map(|f| (f.digest.clone(), f.len));
         let mut file = match tokio::fs::File::create_new(path).await {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let Some((digest, len)) = expected else {
                     return Err(Error::other(
-                        "Read the full file before overwriting it, or use a targeted edit.",
+                        "Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit.",
                     ));
                 };
                 let metadata = tokio::fs::symlink_metadata(path).await?;
@@ -202,6 +216,7 @@ mod tests {
             .await
             .content
             .contains("force=true"));
+        assert!(run(&agent, "read", READ).await.content.contains("three"));
         assert!(run(&agent, "read", r#"{"path":"a","force":true}"#)
             .await
             .content
@@ -209,6 +224,57 @@ mod tests {
         agent.clear_messages();
         assert!(run(&agent, "write", WRITE).await.is_error);
         assert!(run(&agent, "read", READ).await.content.contains("one"));
+    }
+
+    #[tokio::test]
+    async fn tagged_repeats_refresh_sight_and_restore_the_body() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let head = r#"{"path":"a","hashline":true,"limit":1}"#;
+        let middle = r#"{"path":"a","hashline":true,"offset":1,"limit":1}"#;
+        assert!(run(&agent, "read", r#"{"path":"a","limit":1}"#)
+            .await
+            .content
+            .contains("one"));
+        let first = run(&agent, "read", head).await.content;
+        assert!(first.contains("1:one"));
+        assert!(run(&agent, "read", middle).await.content.contains("2:two"));
+        let repeat = run(&agent, "read", head).await.content;
+        assert_eq!(repeat.lines().next(), first.lines().next());
+        assert!(repeat.contains("Unchanged") && !repeat.contains("1:one"));
+        let tag = crate::hashline::tag_for("one\ntwo\nthree\n");
+        let visible = agent.hashline_sight.read().visible_for("a", &tag);
+        assert!(visible.allows(1) && !visible.allows(2));
+        assert_eq!(run(&agent, "read", head).await.content, first);
+        std::fs::write(dir.path().join("a"), "six\ntwo\nthree\n").unwrap();
+        let changed = run(&agent, "read", head).await.content;
+        assert!(changed.contains("1:six") && changed.contains("stale"));
+    }
+
+    #[tokio::test]
+    async fn large_file_requires_gap_free_inline_coverage_of_one_revision() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let path = dir.path().join("a");
+        let body = format!("{}\n", "x".repeat(1500)).repeat(6);
+        std::fs::write(&path, &body).unwrap();
+        let all = r#"{"path":"a","hashline":true}"#;
+        for _ in 0..2 {
+            assert!(run(&agent, "read", all).await.spill.is_some());
+        }
+        let edges = r#"{"path":"a","hashline":true,"limit":4}"#;
+        let gap = r#"{"path":"a","hashline":true,"offset":3,"limit":2}"#;
+        assert!(run(&agent, "read", edges)
+            .await
+            .content
+            .contains("elided 4-5"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        std::fs::write(&path, body.replacen('x', "y", 1)).unwrap();
+        assert!(run(&agent, "read", gap).await.content.contains("4:x"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", edges).await.content.contains("1:y"));
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
     }
 
     #[tokio::test]
@@ -222,7 +288,7 @@ mod tests {
         );
         assert!(run(&agent, "write", WRITE).await.is_error);
         for args in [
-            r#"{"path":"a","offset":1}"#,
+            r#"{"path":"a","offset":2}"#,
             r#"{"path":"a","hashline":true,"limit":1}"#,
         ] {
             assert!(!run(&agent, "read", args).await.is_error);

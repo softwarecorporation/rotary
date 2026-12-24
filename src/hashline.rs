@@ -50,6 +50,11 @@ impl VisibleSet {
         self.all || self.lines.contains(&line)
     }
 
+    pub(crate) fn line_numbers(&self, count: usize) -> impl Iterator<Item = usize> + '_ {
+        let end = if self.all { count } else { 0 };
+        (1..=end).chain(self.lines.iter().copied())
+    }
+
     pub fn allows_range(&self, start: usize, end: usize) -> bool {
         (start..=end).all(|n| self.allows(n))
     }
