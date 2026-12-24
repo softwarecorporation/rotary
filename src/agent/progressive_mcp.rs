@@ -28,7 +28,8 @@ impl Agent {
     /// Off by default. Clearing messages, replacing tools or disabling discovery
     /// forgets selections. A host registration under `mcp__discover` wins and
     /// leaves the registry eager. If scope or policy excludes discovery, eligible
-    /// schemas stay eager. Loading is not a permission gate: known tools can
+    /// schemas stay eager. With a custom authorizer, all in-scope MCP schemas
+    /// stay eager. Loading is not a permission gate: known tools can
     /// still be called directly, subject to the usual checks.
     pub fn set_progressive_mcp(&mut self, enabled: bool) {
         if enabled {
@@ -48,7 +49,12 @@ impl Agent {
         };
         let allowed =
             |name: &str| in_scope(self.scope_profile.as_ref(), &self.extra_allowed_tools, name);
-        // Never probe host hooks, authorizers or approvers with invented calls.
+        // A host authorizer replaces policy and must not be probed with invented calls.
+        if self.authorizer.is_some() {
+            return self
+                .tools
+                .filtered_definitions(|name| !qualified(name) || allowed(name));
+        }
         // Ask is not a denial: the host can approve the real call.
         let eligible = |name: &str| authorize(&self.policy, name, "{}", None) != Decision::Deny;
         if !allowed(NAME) || !eligible(NAME) {
@@ -310,6 +316,45 @@ mod tests {
         assert!(requests[1].1.contains("denied by policy"));
         assert!(requests[2].1.contains("executed"));
         assert!(requests[3].1.contains("denied by policy"));
+    }
+
+    #[tokio::test]
+    async fn custom_authorizer_keeps_scoped_schemas_eager_without_probes() {
+        use crate::permissions::{Approver, Authorizer};
+
+        #[derive(Default)]
+        struct TicketsOnly(Mutex<Vec<String>>);
+        impl Authorizer for TicketsOnly {
+            fn authorize(
+                &self,
+                _: &Policy,
+                tool: &str,
+                _: &str,
+                _: Option<&dyn Approver>,
+                _: Option<&std::path::Path>,
+            ) -> Decision {
+                self.0.lock().push(tool.into());
+                if tool == TARGET {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            }
+        }
+
+        let (mut agent, recorder) = setup(vec![(NAME, json!({})), (TARGET, json!({}))]);
+        agent.set_scope(Scope::Plan);
+        agent.allow_extra_tools([NAME, TARGET]);
+        agent.policy.allowlist = vec!["read".into()];
+        let gate = Arc::new(TicketsOnly::default());
+        agent.set_authorizer(gate.clone());
+        agent.set_progressive_mcp(true);
+        agent.prompt("check ticket").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(*gate.0.lock(), [NAME, TARGET]);
+        assert!(requests[1].1.contains("denied by policy"));
+        assert!(requests[2].1.contains("executed"));
+        assert_eq!(names(&requests[0].0), [TARGET, "read", "write"]);
     }
 
     #[tokio::test]
