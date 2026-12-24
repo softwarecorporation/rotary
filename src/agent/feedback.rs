@@ -36,7 +36,7 @@ impl ToolContext {
         let Ok(slot) = CAPTURE.try_with(Arc::clone) else {
             return;
         };
-        let Some(kind) = classify(command) else {
+        let Some(kind) = classify(command, exit, output) else {
             return;
         };
         let key = Sha256::new()
@@ -162,7 +162,30 @@ enum Kind {
 }
 
 #[cfg(feature = "builtin-tools")]
-fn classify(command: &str) -> Option<Kind> {
+fn script_started(program: &str, script: &str, output: &str) -> bool {
+    let prefix = &output.as_bytes()[..output.len().min(MAX_BYTES)];
+    let prefix = String::from_utf8_lossy(prefix);
+    let mut lines = prefix.lines().map(str::trim).peekable();
+    if matches!(program, "yarn" | "bun") {
+        return lines.any(|line| line.starts_with("$ "));
+    }
+    // npm and pnpm print the lifecycle name followed by the command they launch.
+    while let Some(line) = lines.next() {
+        if let Some(header) = line.strip_prefix("> ") {
+            let mut fields = header.split_whitespace();
+            let package_or_script = fields.next();
+            if (package_or_script == Some(script) || fields.next() == Some(script))
+                && lines.peek().is_some_and(|line| line.starts_with("> "))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "builtin-tools")]
+fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\']) {
         return None;
@@ -211,12 +234,24 @@ fn classify(command: &str) -> Option<Kind> {
     }
     // Make targets are project-defined and inherited MAKEFLAGS can silently skip recipes.
     match (program, words.next(), words.next()) {
-        ("cargo" | "go", Some("build" | "check" | "clippy"), _)
-        | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("build" | "typecheck")) => {
-            Some(Kind::Build)
+        ("cargo" | "go", Some("build" | "check" | "clippy"), _) => Some(Kind::Build),
+        ("npm" | "pnpm" | "yarn", Some(script @ "test"), _)
+        | (
+            "npm" | "pnpm" | "yarn" | "bun",
+            Some("run"),
+            Some(script @ ("build" | "typecheck" | "test")),
+        ) => {
+            // Inherited config can make a missing script exit zero without running anything.
+            if exit == 0 && !script_started(program, script, output) {
+                return None;
+            }
+            Some(if script == "test" {
+                Kind::Test
+            } else {
+                Kind::Build
+            })
         }
-        ("cargo" | "go" | "npm" | "pnpm" | "yarn" | "bun", Some("test"), _)
-        | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("test"))
+        ("cargo" | "go" | "bun", Some("test"), _)
         | ("pytest" | "jest" | "vitest", _, _)
         | ("python" | "python3", Some("-m"), Some("pytest")) => Some(Kind::Test),
         _ => None,
@@ -539,17 +574,60 @@ mod tests {
             "make build",
             "make clippy",
         ] {
-            assert!(classify(command).is_none(), "{command}");
+            assert!(
+                classify(command, 0, "> app@1 build\n> tsc\n$ tsc").is_none(),
+                "{command}"
+            );
         }
         for command in [
             "cargo test --no-fail-fast",
             "go test -count=1",
-            "npm run test",
+            "bun test",
             "vitest run",
         ] {
-            assert!(matches!(classify(command), Some(Kind::Test)), "{command}");
+            assert!(
+                matches!(classify(command, 0, ""), Some(Kind::Test)),
+                "{command}"
+            );
         }
-        assert!(matches!(classify("npm run build"), Some(Kind::Build)));
+    }
+
+    #[test]
+    fn successful_package_scripts_need_execution_evidence() {
+        for output in [
+            "",
+            "(no output)",
+            "npm warn config",
+            "> app@1 prebuild\n> echo setup",
+            "> app@1 build",
+        ] {
+            assert!(classify("npm run build", 0, output).is_none(), "{output}");
+        }
+        for (command, output) in [
+            ("npm run build", "\n> app@1 build\n> tsc\n"),
+            ("npm_config_if_present=true npm run build", "> build\n> tsc"),
+            (
+                "pnpm run typecheck",
+                "> app@1 typecheck /repo\n> tsc --noEmit",
+            ),
+            ("yarn run build", "yarn run v1.22.22\n$ tsc"),
+            ("bun run build", "$ tsc"),
+        ] {
+            assert!(
+                matches!(classify(command, 0, output), Some(Kind::Build)),
+                "{command}"
+            );
+        }
+        for command in ["npm test", "npm run test"] {
+            assert!(matches!(
+                classify(command, 0, "> test\n> jest"),
+                Some(Kind::Test)
+            ));
+        }
+        assert!(matches!(
+            classify("npm run build", 1, ""),
+            Some(Kind::Build)
+        ));
     }
 
     #[test]
@@ -569,13 +647,13 @@ mod tests {
 
     #[test]
     fn parser_is_bounded_and_does_not_treat_pipelines_as_checks() {
-        assert!(classify("cargo test | tail").is_none());
-        assert!(classify("echo cargo test").is_none());
+        assert!(classify("cargo test | tail", 0, "").is_none());
+        assert!(classify("echo cargo test", 0, "").is_none());
         let text = format!(
             "{}\nwarning: unused\nerror[E0425]: name\nerror: could not compile crate",
             "€".repeat(MAX_BYTES)
         );
-        let summary = Summary::parse(classify("cargo check").unwrap(), 101, &text);
+        let summary = Summary::parse(classify("cargo check", 101, &text).unwrap(), 101, &text);
         assert!(summary.partial);
         assert_eq!(summary.counts.errors, 1);
         assert_eq!(summary.counts.warnings, 1);
@@ -615,20 +693,25 @@ mod tests {
         let npm = root.path().join("npm");
         std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let skipped = runner
-            .execute_tools_sync(
-                &[call(
-                    "optional",
-                    "bash",
-                    json!({"command":"PATH=. npm run build --if-present"}),
-                )],
-                &ctx,
-                None,
-            )
-            .await;
-        assert!(!skipped[0].is_error && !skipped[0].content.contains(MARKER));
-        assert!(overlay(&runner).contains("\"stale\""));
-        assert!(overlay(&runner).contains("\"exit_code\":101"));
+        for command in [
+            "PATH=. npm run build --if-present",
+            "PATH=. npm_config_if_present=true npm run build",
+            "PATH=. npm run build",
+        ] {
+            let skipped = runner
+                .execute_tools_sync(
+                    &[call("optional", "bash", json!({"command":command}))],
+                    &ctx,
+                    None,
+                )
+                .await;
+            assert!(
+                !skipped[0].is_error && !skipped[0].content.contains(MARKER),
+                "{command}"
+            );
+            assert!(overlay(&runner).contains("\"stale\""));
+            assert!(overlay(&runner).contains("\"exit_code\":101"));
+        }
         let make = root.path().join("make");
         std::fs::write(&make, "#!/bin/sh\necho false\n").unwrap();
         std::fs::set_permissions(&make, std::fs::Permissions::from_mode(0o755)).unwrap();
