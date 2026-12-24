@@ -1508,6 +1508,7 @@ impl Agent {
                 .as_deref()
                 .map_or(0, crate::compaction::estimate_tokens);
             config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
         }
         if tokens >= config.trigger_threshold {
             let projection = project_compact(&msgs, &config);
@@ -1894,6 +1895,9 @@ impl Agent {
             }
 
             if iteration > 0 {
+                ctx.cancellation
+                    .canceled()
+                    .map_err(|_| AgentError::Cancelled)?;
                 for text in self.steering.take_pending() {
                     self.record_message(Message::user(text));
                 }
@@ -2268,6 +2272,14 @@ impl Agent {
                     self.emit(Event::PlanDecided {
                         decision: decision.clone(),
                     });
+                    if !matches!(decision, PlanDecision::Approve) {
+                        for call in &tool_calls {
+                            self.record_message(Message::tool(
+                                &call.id,
+                                "Error: tool not run because the plan was not approved.",
+                            ));
+                        }
+                    }
                     match decision {
                         PlanDecision::Approve => {
                             plan_approved = true;
@@ -2432,7 +2444,14 @@ impl Agent {
 
     fn apply_before_tool_hooks(&self, call: &ToolCall) -> Result<ToolCall, String> {
         match &self.hooks {
-            Some(hooks) => hooks.run_before_tool(call),
+            Some(hooks) => hooks.run_before_tool(call).inspect_err(|_| {
+                if call.name == progressive_mcp::NAME && !self.tools.contains(progressive_mcp::NAME)
+                {
+                    if let Some(discovery) = &self.progressive_mcp {
+                        discovery.record_veto();
+                    }
+                }
+            }),
             None => Ok(call.clone()),
         }
     }
@@ -4692,6 +4711,19 @@ mod tests {
     }
 
     #[test]
+    fn request_caps_recent_history_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(2_700));
+        agent.append_message(Message::assistant("a".repeat(500)));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(latest.clone());
+        assert_eq!(estimate_messages(&agent.projected_history()), 200);
+        assert_eq!(agent.request_messages(), [latest]);
+    }
+
+    #[test]
     fn request_preserves_oversized_tool_batch_after_system_reservation() {
         let mut agent = Agent::new();
         agent.auto_compact_after = 1_000;
@@ -4731,7 +4763,7 @@ mod tests {
         agent.append_message(Message::tool("x", "ok"));
         let steer = Message::user("q".repeat(900));
         agent.append_message(steer.clone());
-        assert_eq!(agent.request_messages(), [steer.clone()]);
+        assert_eq!(agent.request_messages(), std::slice::from_ref(&steer));
         agent.append_message(Message::user("also"));
         assert_eq!(agent.request_messages(), [steer, Message::user("also")]);
     }
@@ -4814,6 +4846,44 @@ mod tests {
                 )])))
             }
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_during_tool_preserves_pending_steering() {
+        let mut agent = Agent::new();
+        let cancellation = agent.cancellation_handle();
+        let registry = ToolRegistry::new();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "noop",
+                "noop",
+                "{}",
+                Box::new(move |_ctx, _args| {
+                    cancellation.cancel();
+                    Box::pin(async { ToolResult::ok("call_1", "ok") })
+                }),
+            )
+            .with_effect(ToolEffect::Read),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(SteeringProvider {
+            session: agent.session_handle(),
+            live: agent.messages_handle(),
+            steering: agent.steering_handle(),
+            calls: Default::default(),
+        }));
+
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(agent.steering_handle().take_pending(), ["after tools"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "after tools"));
     }
 
     #[cfg(feature = "providers")]
@@ -5218,6 +5288,11 @@ mod tests {
             "a rejected plan still ran its tools"
         );
         assert!(seen.lock().iter().any(|l| l == "plan_proposed:1"));
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+        assert!(history[2].content.starts_with("Error:"));
+        assert_eq!(history[3].role, Role::User);
         assert!(
             message_texts(&agent)
                 .iter()
@@ -5266,6 +5341,9 @@ mod tests {
             provider_calls.load(Ordering::SeqCst) > 1,
             "revision did not loop back to the model"
         );
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert!(
             message_texts(&agent)
                 .iter()

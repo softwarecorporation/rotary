@@ -253,6 +253,9 @@ impl Agent {
                 self.clear_reads();
             }
             let mut applied: Vec<(&Path, &Change)> = Vec::new();
+            if !plan.is_empty() {
+                self.tool_cache.invalidate_all();
+            }
             for (path, change) in &plan {
                 if let Err(error) = replace(&journal.root, path, &change.from, &change.to) {
                     let mut partial = false;
@@ -368,14 +371,15 @@ impl ToolContext {
             requested
         };
         let relative = relative.strip_prefix(".").unwrap_or(relative);
-        if relative != path || !eligible(path) || !safe_text(next) {
+        if relative != path || !eligible(path) {
             return None;
         }
+        let record = safe_text(next);
         let mut lock = turn.pending.lock();
         let Some(changes) = lock.as_mut() else {
             return Some(Err(conflict(path)));
         };
-        if !git_visible(&turn.root.path, path) {
+        if (!record && !changes.contains_key(path)) || !git_visible(&turn.root.path, path) {
             return None;
         }
         let target = match Target::open(&turn.root, path) {
@@ -412,6 +416,11 @@ impl ToolContext {
             return Some(Ok(()));
         }
         Some(replace(&turn.root, path, &before, &after).map(|()| {
+            // Only a committed rewrite invalidates the earlier safe image.
+            if !record {
+                changes.remove(path);
+                return;
+            }
             changes
                 .entry(path.to_owned())
                 .or_insert(Change {
@@ -655,6 +664,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restoring_files_invalidates_cached_listings() {
+        let (_dir, mut agent) = setup();
+        write_turn(&mut agent, &[("created.txt", "text")]).await;
+        let ctx = Arc::new(agent.tool_context());
+        let call = crate::agent::ToolCall {
+            id: "list".into(),
+            name: "ls".into(),
+            arguments: r#"{"path":"."}"#.into(),
+        };
+        let listed = async |agent: &Agent| {
+            let (_, result) = agent.execute_single_tool(&call, &ctx).await;
+            assert!(!result.is_error, "{}", result.content);
+            result.content.contains("created.txt")
+        };
+        assert!(listed(&agent).await);
+        agent.undo(1).unwrap();
+        assert!(!listed(&agent).await);
+        agent.redo(1).unwrap();
+        assert!(listed(&agent).await);
+    }
+
+    #[tokio::test]
     async fn retained_backups_do_not_lose_committed_writes_or_cursor_updates() {
         let (dir, mut agent) = setup();
         let workspace = Arc::get_mut(&mut agent.checkpoints.as_mut().unwrap().root).unwrap();
@@ -672,6 +703,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "original");
         assert_eq!(fs::read_to_string(&backups[1]).unwrap(), "modified");
         assert!(agent.take_file_checkpoint_backups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn excluded_rewrite_leaves_only_unrelated_files_undoable() {
+        let (dir, mut agent) = setup();
+        write_turn(
+            &mut agent,
+            &[("a", "safe"), ("b", "keep"), ("a", "token: example")],
+        )
+        .await;
+        assert_eq!(agent.undo(1).unwrap(), [Path::new("b")]);
+        assert!(!dir.path().join("b").exists());
+        assert_eq!(agent.redo(1).unwrap(), [Path::new("b")]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a")).unwrap(),
+            "token: example"
+        );
     }
 
     #[tokio::test]
