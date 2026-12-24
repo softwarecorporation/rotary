@@ -88,7 +88,7 @@ mlua = { version = "0.10", default-features = false, features = ["luajit", "vend
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"], optional = true }
 hex = { version = "0.4", optional = true }
 getrandom = { version = "0.4", optional = true }
-praefectus = { version = "0.10.1", optional = true }
+praefectus = { version = "0.9.1", optional = true }
 
 # Optional — memory / sqlite-sessions
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }

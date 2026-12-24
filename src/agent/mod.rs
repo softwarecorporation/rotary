@@ -2867,6 +2867,20 @@ impl Agent {
             }
         }
 
+        let discovery = discovery.filter(|_| progressive_mcp::is_synthetic(tools, &resolved_name));
+        if discovery.is_some()
+            && !mode::tool_allowed_with_extra(
+                &mode::profile(discovery_scope),
+                extra_allowed_tools,
+                &resolved_name,
+            )
+        {
+            return ToolResult::err(
+                &call.id,
+                format!("tool not in scope {}: {resolved_name}", discovery_scope.name()),
+            );
+        }
+
         // Policy evaluate without Approver (pi: beforeToolCall is separate async gate).
         let mut decision = match authorizer {
             Some(auth) => auth.authorize(
@@ -2907,9 +2921,6 @@ impl Agent {
             }
         }
 
-        let discovery = discovery.filter(|_| {
-            resolved_name == progressive_mcp::NAME && !tools.contains(progressive_mcp::NAME)
-        });
         if let Some(discovery) = discovery.filter(|_| decision != Decision::Allow) {
             discovery.record_veto();
         }
