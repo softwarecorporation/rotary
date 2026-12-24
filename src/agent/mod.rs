@@ -5,11 +5,29 @@
 //! grok-build (moka cache, dashmap registry, parking_lot), and pi_agent_rust
 //! (stable event ordering, bounded tool recursion).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod file_checkpoint;
 mod pipeline;
-pub(crate) mod reads;
+mod progressive_mcp;
 mod tool_types;
 mod turn;
 pub use tool_types::*;
+
+/// Input waiting for the next provider round. The host owns fallback delivery
+/// when a prompt finishes without another model request.
+#[derive(Clone, Default)]
+pub struct SteeringHandle(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl SteeringHandle {
+    pub fn push(&self, text: String) {
+        let safe = crate::secrets::Redactor::new().redact(&text);
+        self.0.lock().push(safe);
+    }
+
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
 
 use crate::compaction::{
     apply_compaction_result, compact_messages_semantically, estimate_messages, project_compact,
@@ -591,6 +609,8 @@ pub struct Agent {
     subagent_provider: Option<Arc<dyn Provider>>,
     pub max_tool_iterations: usize,
     pub auto_compact_after: usize,
+    /// Shorten old command and search output in provider requests under pressure.
+    pub fold_tool_results: bool,
     /// Opt-in session todo engine. `None` preserves the historical builtin tool.
     /// When enabled, each provider request receives a fresh, transient todo
     /// snapshot without adding it to the durable message history.
@@ -612,6 +632,7 @@ pub struct Agent {
         Option<crate::autoresearch_controller::AutoresearchControllerHandle>,
     /// Extra tool names the host added after scope selection (MCP, plugins).
     extra_allowed_tools: Vec<String>,
+    progressive_mcp: Option<Arc<progressive_mcp::Discovery>>,
     pub sandbox: Option<Arc<crate::sandbox::SandboxManager>>,
     pub os_sandbox: Option<Arc<crate::sandbox::OsSandboxRunner>>,
     #[cfg(feature = "ipc")]
@@ -633,6 +654,7 @@ pub struct Agent {
     #[cfg(feature = "personality")]
     pub personality: Option<crate::personality::Personality>,
     turn_cancellation: CancellationHandle,
+    steering: SteeringHandle,
     subagent_manager: crate::subagent::SubagentManager,
     subagent_parent_id: Option<String>,
     subagent_manager_attached: bool,
@@ -655,6 +677,8 @@ pub struct Agent {
     file_versions: Option<Arc<RwLock<crate::snapshot::FileVersionGuard>>>,
     hunk_log: Arc<RwLock<crate::hashline::HunkLog>>,
     shadow_git: Option<crate::shadow_git::ShadowGit>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    checkpoints: Option<file_checkpoint::Journal>,
     worktree_claim: Option<crate::permissions::WorktreeClaim>,
     pub exec: Arc<crate::tools::exec::ExecRegistry>,
     pub subtasks: Arc<RwLock<Vec<crate::subtask::Subtask>>>,
@@ -699,6 +723,7 @@ impl Agent {
             subagent_provider: None,
             max_tool_iterations: 50,
             auto_compact_after: 0,
+            fold_tool_results: false,
             todo_config: None,
             todo_state: Arc::new(RwLock::new(TodoState::default())),
             hashline_sight: Arc::new(RwLock::new(crate::hashline::HashlineSight::new())),
@@ -710,6 +735,7 @@ impl Agent {
             #[cfg(feature = "autoresearch")]
             autoresearch_controller: None,
             extra_allowed_tools: Vec::new(),
+            progressive_mcp: None,
             sandbox: None,
             os_sandbox: None,
             #[cfg(feature = "ipc")]
@@ -728,6 +754,7 @@ impl Agent {
             #[cfg(feature = "personality")]
             personality: None,
             turn_cancellation: CancellationHandle::new(),
+            steering: SteeringHandle::default(),
             subagent_manager: crate::subagent::SubagentManager::new(),
             subagent_parent_id: None,
             subagent_manager_attached: false,
@@ -753,6 +780,8 @@ impl Agent {
             file_versions: None,
             hunk_log: Arc::new(RwLock::new(crate::hashline::HunkLog::new())),
             shadow_git: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            checkpoints: None,
             worktree_claim: None,
             exec: Arc::new(crate::tools::exec::ExecRegistry::new()),
             subtasks: Arc::new(RwLock::new(Vec::new())),
@@ -865,6 +894,9 @@ impl Agent {
     }
 
     pub fn set_tools(&mut self, tools: ToolRegistry) {
+        if let Some(discovery) = &self.progressive_mcp {
+            discovery.clear();
+        }
         self.tools = Arc::new(tools);
     }
 
@@ -1090,6 +1122,10 @@ impl Agent {
 
     pub fn set_workspace_root(&mut self, path: impl Into<std::path::PathBuf>) {
         let new_root = path.into();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.workspace_root != new_root {
+            self.checkpoints = None;
+        }
         let mut sandbox_config = self.sandbox.as_ref().map(|sb| sb.config());
         if let Some(config) = sandbox_config.as_mut() {
             config.workspace_root = new_root.clone();
@@ -1446,11 +1482,43 @@ impl Agent {
         self.messages.write().push(message);
     }
 
+    fn projected_history(&self) -> Vec<Message> {
+        let mut msgs = self.session.read().provider_messages();
+        if self.fold_tool_results {
+            let threshold = self.auto_compact_threshold();
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            if estimate_messages(&msgs) + system >= threshold - threshold / 4 {
+                crate::compaction::fold_old_outputs(&mut msgs);
+            }
+        }
+        msgs
+    }
+
     fn request_messages(&self) -> Vec<Message> {
-        let msgs = self.session.read().provider_messages();
+        let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        if tokens >= self.auto_compact_threshold() {
-            let projection = project_compact(&msgs, &self.compaction_config());
+        let mut config = self.compaction_config();
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            // The newest input can itself exceed keep_recent. Never drop it
+            // or return a tool result without its assistant call.
+            let mut start = msgs.len().saturating_sub(1);
+            while start > 0 && msgs[start].role == Role::Tool {
+                start -= 1;
+            }
+            config.keep_recent = config
+                .keep_recent
+                .max(estimate_messages(&msgs[start..]) + msgs.len() - start);
+        }
+        if tokens >= config.trigger_threshold {
+            let projection = project_compact(&msgs, &config);
             if projection.step != crate::compaction::ProjectionStep::None {
                 self.clear_reads();
             }
@@ -1480,6 +1548,12 @@ impl Agent {
 
     pub fn enable_cassette_replay(&mut self) {
         self.cassette_replay = true;
+    }
+
+    /// Queue steering without interrupting an assistant/tool-result pair. After
+    /// `prompt` returns, collect any unsent text before starting the next turn.
+    pub fn steering_handle(&self) -> SteeringHandle {
+        self.steering.clone()
     }
 
     pub fn session_handle(&self) -> Arc<RwLock<crate::session::Session>> {
@@ -1596,8 +1670,16 @@ impl Agent {
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
         self.clear_reads();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(journal) = &self.checkpoints {
+            journal.clear();
+        }
+        self.steering.take_pending();
         self.messages.write().clear();
         self.session.write().clear();
+        if let Some(discovery) = &self.progressive_mcp {
+            discovery.clear();
+        }
     }
 
     /// Shared handle to the live message projection.
@@ -1688,6 +1770,11 @@ impl Agent {
     /// Run a prompt through the agent loop.
     /// Streams events to subscribers, executes tools, cycles turns.
     pub async fn prompt(&mut self, text: &str) -> Result<(), AgentError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let checkpoint = self
+            .checkpoints
+            .as_mut()
+            .map(file_checkpoint::Journal::begin);
         #[cfg(feature = "script")]
         {
             self.script_run_id = uuid::Uuid::new_v4().to_string();
@@ -1726,6 +1813,8 @@ impl Agent {
         }
         #[cfg(feature = "script")]
         self.exec.wait_scripts_for(Some(&self.script_run_id)).await;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(checkpoint);
         if result.is_ok() {
             self.emit(Event::AgentEnd);
         }
@@ -1742,7 +1831,15 @@ impl Agent {
             context_window,
             auto_compact_at,
         });
-        if tokens >= auto_compact_at {
+        if tokens >= auto_compact_at
+            && (!self.fold_tool_results
+                || estimate_messages(&self.projected_history())
+                    + self
+                        .system_prompt
+                        .as_deref()
+                        .map_or(0, crate::compaction::estimate_tokens)
+                    >= auto_compact_at)
+        {
             self.compact("auto-compact before prompt");
         }
 
@@ -1804,6 +1901,11 @@ impl Agent {
                 self.deliver_background_result(&call, &result);
             }
 
+            if iteration > 0 {
+                for text in self.steering.take_pending() {
+                    self.record_message(Message::user(text));
+                }
+            }
             let mut messages = self.request_messages_with_todo_state();
             if let Some(reads) = &self.reads {
                 if let Some(warning) = reads.stale_warning().await {
@@ -1851,7 +1953,7 @@ impl Agent {
                 system
             };
 
-            let tool_definitions = self.tools.definitions();
+            let tool_definitions = self.model_tool_definitions();
             self.audit_prompt(&messages, &system, &tool_definitions);
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
@@ -2492,8 +2594,11 @@ impl Agent {
                     _ => self.reads.clone(),
                 };
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
+                let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
                 let handle = tokio::spawn(async move {
                     #[cfg(feature = "script")]
                     let _script_dispatch = script_dispatch;
@@ -2509,6 +2614,9 @@ impl Agent {
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        checkpoint,
+                        discovery.as_deref(),
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2676,6 +2784,9 @@ impl Agent {
             &call,
             ctx,
             &self.extra_allowed_tools,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.checkpoints.as_ref().and_then(|j| j.active.clone()),
+            self.progressive_mcp.as_deref(),
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
@@ -2744,6 +2855,10 @@ impl Agent {
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
+        #[cfg(any(target_os = "linux", target_os = "macos"))] checkpoint: Option<
+            file_checkpoint::Turn,
+        >,
+        discovery: Option<&progressive_mcp::Discovery>,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2804,6 +2919,13 @@ impl Agent {
                 ToolResult::approval_required(&call.id)
             }
             Decision::Allow => {
+                if let Some(discovery) = discovery.filter(|_| {
+                    resolved_name == progressive_mcp::NAME && !tools.contains(progressive_mcp::NAME)
+                }) {
+                    let mut result = discovery.run(tools, scope_profile, extra_allowed_tools, call);
+                    result.content = crate::secrets::Redactor::new().redact(&result.content);
+                    return result;
+                }
                 let effect = tools.effect_of(&resolved_name);
                 let cache_key = format!(
                     "{}:{}:{}",
@@ -2828,8 +2950,10 @@ impl Agent {
                     // dispatches the bounded declarative plan below.
                     ToolResult::ok(&call.id, "")
                 } else {
-                    let execution = tools.execute(&resolved_name, ctx, &call.arguments);
-                    match reads::ACTIVE.scope(reads, execution).await {
+                    let execute = tools.execute(&resolved_name, ctx, &call.arguments);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let execute = file_checkpoint::CURRENT.scope(checkpoint, execute);
+                    match reads::ACTIVE.scope(reads, execute).await {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }
@@ -4525,6 +4649,56 @@ mod tests {
     }
 
     #[test]
+    fn fold_only_old_search_results_in_requests_under_pressure() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 6_000;
+        agent.append_message(Message::system("preserve"));
+        let output = "語".repeat(4_000);
+        for (id, name) in [
+            ("old", "code_intel"),
+            ("file", "read"),
+            ("recent", "bash"),
+            ("new", "ls"),
+        ] {
+            agent.append_message(Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            agent.append_message(Message::tool(
+                id,
+                if id == "old" {
+                    &output
+                } else {
+                    &output[..3000]
+                },
+            ));
+        }
+        let original = agent.session.read().provider_messages();
+        assert_eq!(agent.projected_history(), original);
+        agent.fold_tool_results = true;
+        let request = agent.request_messages();
+        assert_eq!(request[..2], original[..2]);
+        assert_eq!(request[2].tool_call_id.as_deref(), Some("old"));
+        assert!(request[2].content.contains("omitted"));
+        assert_eq!(request[3..], original[3..]);
+        assert_eq!(agent.session.read().provider_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.set_system_prompt("a".repeat(10_500));
+        assert_eq!(agent.request_messages(), request);
+        agent.auto_compact_after = 100_000;
+        assert_eq!(agent.request_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.append_message(Message::user("q".repeat(10_000)));
+        let pruned = agent.request_messages();
+        assert!(estimate_messages(&pruned) + 3500 <= 10_000);
+        assert_eq!(pruned.last().unwrap().role, Role::User);
+    }
+
+    #[test]
     fn append_message_reaches_request_messages() {
         let agent = Agent::new();
         agent.append_message(Message::user("steer"));
@@ -4553,6 +4727,7 @@ mod tests {
     struct SteeringProvider {
         session: Arc<RwLock<crate::session::Session>>,
         live: Arc<RwLock<Vec<Message>>>,
+        steering: SteeringHandle,
         calls: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
     }
 
@@ -4585,6 +4760,7 @@ mod tests {
                 let steer = Message::user("steer");
                 self.session.write().append_message(&steer);
                 self.live.write().push(steer);
+                self.steering.push("after tools".into());
                 Ok(Box::new(futures::stream::iter([
                     Ok(crate::provider::StreamEvent::ToolCall(ToolCall {
                         id: "call_1".into(),
@@ -4594,6 +4770,7 @@ mod tests {
                     Ok(crate::provider::StreamEvent::Done),
                 ])))
             } else {
+                self.steering.push("next prompt".into());
                 Ok(Box::new(futures::stream::iter([Ok(
                     crate::provider::StreamEvent::Done,
                 )])))
@@ -4621,12 +4798,15 @@ mod tests {
         agent.set_provider(Arc::new(SteeringProvider {
             session: agent.session_handle(),
             live: agent.messages_handle(),
+            steering: agent.steering_handle(),
             calls: Arc::clone(&calls),
         }));
         agent.prompt("hello").await.unwrap();
         let calls = calls.lock();
         assert!(calls.len() >= 2, "expected a second tool iteration");
         assert!(!calls[0].iter().any(|c| c == "steer"));
+        assert!(calls[1].ends_with(&["ok".into(), "after tools".into()]));
+        assert_eq!(agent.steering_handle().take_pending(), ["next prompt"]);
         assert!(
             calls[1].iter().any(|c| c == "steer"),
             "mid-turn append_message not observed on the next iteration: {:?}",
@@ -5801,6 +5981,35 @@ mod tests {
         );
         let patched = std::fs::read_to_string(dir.path().join("f.txt")).unwrap();
         assert_eq!(patched, "alpha\ndelta\ngamma\n");
+    }
+
+    #[cfg(all(feature = "providers", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn file_checkpoint_spans_prompt_not_provider_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let file = dir.path().join("f.txt");
+        let dirty = "alpha\nbeta\ngamma\n";
+        std::fs::write(&file, dirty).unwrap();
+        let registry = ToolRegistry::new();
+        crate::tools::register_apply_patch_tool(&registry);
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.enable_file_checkpoints().unwrap();
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(ApplyPatchProvider {
+            calls: Default::default(),
+        }));
+        agent.prompt("go").await.unwrap();
+        assert_eq!(agent.file_checkpoint_counts(), (1, 0));
+        agent.undo(1).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), dirty);
     }
 
     #[cfg(feature = "providers")]

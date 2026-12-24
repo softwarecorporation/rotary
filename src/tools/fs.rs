@@ -101,6 +101,33 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
     })
 }
 
+pub(super) async fn write_file(
+    ctx: &ToolContext,
+    requested: &str,
+    full: &std::path::Path,
+    source: Option<&str>,
+    next: &str,
+) -> std::io::Result<()> {
+    let tracker = reads::current();
+    let write = async {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(result) = ctx.checkpoint_write(requested, full, source, next) {
+        return result;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (ctx, requested);
+    if let (None, Some(reads)) = (source, &tracker) {
+        return reads.write(full, next).await;
+    }
+    tokio::fs::write(full, next).await
+    };
+    write.await?;
+    if let Some(reads) = tracker {
+        reads.forget(full);
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
     Box::pin(async move {
         let path = match parse_str_field(&args, "path") {
@@ -135,16 +162,8 @@ pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         if let Some(store) = &ctx.snapshots {
             store.write().snapshot_file(&full);
         }
-        let tracker = reads::current();
-        let result = match &tracker {
-            Some(reads) => reads.write(&full, &content).await,
-            None => tokio::fs::write(&full, &content).await,
-        };
-        match result {
+        match write_file(&ctx, &path, &full, None, &content).await {
             Ok(_) => {
-                if let Some(reads) = tracker {
-                    reads.forget(&full);
-                }
                 debug!("wrote {} bytes to {}", content.len(), full.display());
                 ToolResult::ok(
                     "write",
@@ -202,13 +221,8 @@ pub(crate) fn exec_edit(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
             );
         }
         let new_content = content.replacen(&old_string, &new_string, 1);
-        match tokio::fs::write(&full, &new_content).await {
-            Ok(_) => {
-                if let Some(reads) = reads::current() {
-                    reads.forget(&full);
-                }
-                ToolResult::ok("edit", format!("edited {path}"))
-            }
+        match write_file(&ctx, &path, &full, Some(&content), &new_content).await {
+            Ok(_) => ToolResult::ok("edit", format!("edited {path}")),
             Err(e) => ToolResult::err("edit", format!("write failed: {e}")),
         }
     })
@@ -268,11 +282,8 @@ pub(crate) fn exec_hashline_edit(ctx: Arc<ToolContext>, args: String) -> ToolFut
                         tag: tag.clone(),
                     });
                 }
-                match tokio::fs::write(&full, &next).await {
+                match write_file(&ctx, &path, &full, Some(&content), &next).await {
                     Ok(_) => {
-                        if let Some(reads) = reads::current() {
-                            reads.forget(&full);
-                        }
                         ctx.hashline_sight.write().forget(&path);
                         let display = full
                             .strip_prefix(&ctx.workspace_root)

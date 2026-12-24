@@ -28,7 +28,7 @@ path = "src/lib.rs"
 default = ["native", "builtin-tools"]
 # Host-driven agent state machine: no native runtime, filesystem, network or RNG.
 lite = []
-native = ["dep:tracing", "dep:dashmap", "dep:moka", "dep:uuid", "dep:chrono", "dep:cancellation-token", "dep:sha2", "dep:tempfile", "tokio/rt", "tokio/time", "tokio/macros", "tokio/fs", "tokio/io-util"]
+native = ["dep:rustix", "dep:tracing", "dep:dashmap", "dep:moka", "dep:uuid", "dep:chrono", "dep:cancellation-token", "dep:sha2", "dep:tempfile", "tokio/rt", "tokio/time", "tokio/macros", "tokio/fs", "tokio/io-util"]
 # Product CLI (`rx4` binary). Slim library hosts should leave this off.
 cli = ["native", "dep:clap"]
 computer-use = ["native", "dep:ed25519-dalek", "dep:hex", "dep:rand_core", "dep:praefectus"]
@@ -104,8 +104,8 @@ tempfile = { version = "3", optional = true }
 # IPC token compare. Marketplace does not use this crate.
 subtle = { version = "2.6.1", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["process"], optional = true }
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["process", "fs"], optional = true }
 
 [[example]]
 name = "provider_agent"

@@ -100,6 +100,17 @@ impl ReadTracker {
         file.seen_lines.extend(visible);
     }
 
+    pub(crate) fn check_overwrite(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let files = self.0.lock();
+        let Some(file) = files.get(path).filter(|f| f.seen_lines.len() == f.line_count) else {
+            return Err(std::io::Error::other("Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit."));
+        };
+        if digest_bytes(bytes) != file.digest {
+            return Err(std::io::Error::other("Stale read: file changed. Read the full file again before overwriting it."));
+        }
+        Ok(())
+    }
+
     /// Create exclusively or check and overwrite through the same handle so
     /// a path replacement cannot turn a new-file write into a blind overwrite.
     pub async fn write(&self, path: &Path, content: &str) -> std::io::Result<()> {
@@ -111,11 +122,11 @@ impl ReadTracker {
             .lock()
             .get(path)
             .filter(|f| f.seen_lines.len() == f.line_count)
-            .map(|f| (f.digest.clone(), f.len));
+            .map(|f| f.len);
         let mut file = match tokio::fs::File::create_new(path).await {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                let Some((digest, len)) = expected else {
+                let Some(len) = expected else {
                     return Err(Error::other(
                         "Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit.",
                     ));
@@ -133,11 +144,7 @@ impl ReadTracker {
                     .await?;
                 let mut bytes = Vec::new();
                 (&mut file).take(len + 1).read_to_end(&mut bytes).await?;
-                if digest_bytes(&bytes) != digest {
-                    return Err(Error::other(
-                        "Stale read: file changed. Read the full file again before overwriting it.",
-                    ));
-                }
+                self.check_overwrite(path, &bytes)?;
                 file.rewind().await?;
                 file.set_len(0).await?;
                 file

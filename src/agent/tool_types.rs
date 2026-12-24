@@ -387,9 +387,17 @@ impl ToolRegistry {
     }
 
     pub fn definitions(&self) -> Vec<serde_json::Value> {
+        self.filtered_definitions(|_| true)
+    }
+
+    pub(super) fn filtered_definitions(
+        &self,
+        mut include: impl FnMut(&str) -> bool,
+    ) -> Vec<serde_json::Value> {
         let mut definitions: Vec<serde_json::Value> = self
             .tools
             .iter()
+            .filter(|t| include(&t.name))
             .map(|t| {
                 serde_json::json!({
                     "name": t.name,
@@ -431,6 +439,10 @@ impl ToolRegistry {
     /// Whether a tool is registered under this exact name.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    pub(super) fn description(&self, name: &str) -> Option<String> {
+        self.tools.get(name).map(|t| t.description.clone())
     }
 
     /// Get the effect class for a tool.
