@@ -2783,7 +2783,13 @@ impl Agent {
                         result.content = crate::secrets::Redactor::new().redact(&result.content);
                         return result;
                     }
-                    if discovery.deferred(&resolved_name) {
+                    if discovery.deferred(&resolved_name)
+                        && progressive_mcp::in_scope(
+                            scope_profile,
+                            extra_allowed_tools,
+                            progressive_mcp::NAME,
+                        )
+                    {
                         return ToolResult::err(
                             &call.id,
                             "Load this tool with mcp__discover first",

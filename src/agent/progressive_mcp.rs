@@ -7,6 +7,10 @@ use std::collections::HashSet;
 pub(super) const NAME: &str = "mcp__discover";
 const PAGE: usize = 20;
 
+pub(super) fn in_scope(profile: Option<&Profile>, extra: &[String], name: &str) -> bool {
+    profile.is_none_or(|p| mode::tool_allowed_with_extra(p, extra, name))
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     loaded: RwLock<HashSet<String>>,
@@ -39,11 +43,9 @@ impl Agent {
         else {
             return self.tools.definitions();
         };
-        let allowed = |name: &str| {
-            self.scope_profile.as_ref().is_none_or(|profile| {
-                mode::tool_allowed_with_extra(profile, &self.extra_allowed_tools, name)
-            })
-        };
+        let allowed =
+            |name: &str| in_scope(self.scope_profile.as_ref(), &self.extra_allowed_tools, name);
+        let can_discover = allowed(NAME);
         let mut count = 0;
         let loaded = discovery.loaded.read();
         let mut definitions = self.tools.filtered_definitions(|name| {
@@ -54,9 +56,9 @@ impl Agent {
                 return false;
             }
             count += 1;
-            loaded.contains(name)
+            !can_discover || loaded.contains(name)
         });
-        if count > 0 && allowed(NAME) {
+        if count > 0 && can_discover {
             let pos = definitions.partition_point(|d| d["name"].as_str().is_some_and(|n| n < NAME));
             definitions.insert(pos, json!({
                 "name": NAME,
@@ -101,9 +103,7 @@ impl Discovery {
                 "Expected query and optional offset, or load with exact MCP names",
             );
         };
-        let eligible = |name: &str| {
-            qualified(name) && profile.is_none_or(|p| mode::tool_allowed_with_extra(p, extra, name))
-        };
+        let eligible = |name: &str| qualified(name) && in_scope(profile, extra, name);
         if let Some(names) = request.load {
             if !(1..=PAGE).contains(&names.len())
                 || names.iter().any(|n| !eligible(n) || !tools.contains(n))
@@ -273,6 +273,19 @@ mod tests {
         let requests = recorder.requests.lock();
         assert_eq!(names(&requests[0].0), ["read", "write"]);
         assert!(requests[1].1.contains("not in scope"));
+    }
+
+    #[tokio::test]
+    async fn plan_keeps_explicitly_allowed_mcp_tool_eager_without_discovery() {
+        let (mut agent, recorder) = setup(vec![(TARGET, json!({"ticket_id":"42"}))]);
+        agent.set_progressive_mcp(true);
+        agent.set_scope(Scope::Plan);
+        agent.allow_extra_tools([TARGET]);
+        agent.policy.allowlist.push(TARGET.into());
+        agent.prompt("check ticket").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(names(&requests[0].0), [TARGET, "read", "write"]);
+        assert!(requests[1].1.contains("executed"));
     }
 
     #[tokio::test]
