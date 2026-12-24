@@ -2640,7 +2640,9 @@ impl Agent {
                     continue;
                 }
                 let ctx = Arc::clone(ctx);
-                let capture = if self.feedback.is_some() {
+                let synthetic = self.progressive_mcp.is_some()
+                    && progressive_mcp::is_synthetic(&self.tools, normalize_tool_name(&call.name));
+                let capture = if self.feedback.is_some() && !synthetic {
                     // A failed or cancelled process may still have changed the workspace.
                     match self.tools.effect_of(normalize_tool_name(&call.name)) {
                         ToolEffect::Process => self.invalidate_verification("process"),
@@ -6442,8 +6444,18 @@ mod tests {
                 name: name.into(),
                 arguments: args.into(),
             };
-            assert!(!agent.execute_tools_sync(&[call], &ctx, None).await[0].is_error);
+            let mut background = BackgroundQueue::new();
+            let results = agent.execute_tools(&[call], &ctx, &mut background).await;
+            assert!(!results[0].is_error);
+            agent.deliver_tool_results(&results, &mut background);
         }
+        agent.set_progressive_mcp(true);
+        let search = ToolCall {
+            id: "search".into(),
+            name: progressive_mcp::NAME.into(),
+            arguments: "{}".into(),
+        };
+        assert!(!agent.execute_tools_sync(&[search], &ctx, None).await[0].is_error);
         assert!(agent
             .request_messages_with_todo_state()
             .iter()
