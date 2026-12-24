@@ -154,8 +154,8 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
     let tools: &[(&str, &str, &str, crate::agent::ToolExecuteFn, ToolEffect)] = &[
         (
             "read",
-            "Read a file with line numbers. offset is the start line for the plain read; ignored when hashline is true. limit is the max lines (plain) or max visible lines (hashline; head/tail are derived from limit only).",
-            r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"Start line for the plain numbered read. Ignored when hashline is true."},"limit":{"type":"integer","description":"Max lines for the plain read, or max visible lines for a hashline read."},"hashline":{"type":"boolean","description":"If true, return a tagged hashline read and record visibility for hashline_edit."}},"required":["path"]}"#,
+            "Read a file with line numbers. offset is the zero-based start line. limit is the max lines (plain) or max visible lines (hashline; head/tail are derived from limit only).",
+            r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"Zero-based start line."},"limit":{"type":"integer","description":"Max lines for the plain read, or max visible lines for a hashline read."},"hashline":{"type":"boolean","description":"If true, return a tagged hashline read and record visibility for hashline_edit."},"force":{"type":"boolean","description":"Show unchanged content again instead of a repeat-read notice."}},"required":["path"]}"#,
             fs::exec_read,
             ToolEffect::Read,
         ),

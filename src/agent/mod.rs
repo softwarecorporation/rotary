@@ -6,6 +6,7 @@
 //! (stable event ordering, bounded tool recursion).
 
 mod pipeline;
+pub(crate) mod reads;
 mod tool_types;
 mod turn;
 pub use tool_types::*;
@@ -598,6 +599,7 @@ pub struct Agent {
     pub todo_state: Arc<RwLock<TodoState>>,
     /// Hashline visibility from the last tagged read, shared across tool calls.
     hashline_sight: Arc<RwLock<crate::hashline::HashlineSight>>,
+    reads: Option<Arc<reads::ReadTracker>>,
     /// Opt-in command that must pass before a task can complete.
     pub quality_gate: Option<QualityGateConfig>,
     #[cfg(feature = "graph-memory")]
@@ -700,6 +702,7 @@ impl Agent {
             todo_config: None,
             todo_state: Arc::new(RwLock::new(TodoState::default())),
             hashline_sight: Arc::new(RwLock::new(crate::hashline::HashlineSight::new())),
+            reads: None,
             quality_gate: None,
             #[cfg(feature = "graph-memory")]
             semantic_recall: None,
@@ -789,6 +792,21 @@ impl Agent {
     pub fn set_model_binding(&mut self, binding: ModelBinding) {
         self.model = binding.model_id.clone();
         self.model_binding = Some(binding);
+    }
+
+    /// Track builtin reads, warn about external changes and require a current
+    /// full read before overwriting a file. Disabled by default.
+    pub fn set_read_tracking_enabled(&mut self, enabled: bool) {
+        if enabled != self.reads.is_some() {
+            self.reads = enabled.then(Arc::default);
+            self.tool_cache.invalidate_all();
+        }
+    }
+
+    fn clear_reads(&self) {
+        if let Some(reads) = &self.reads {
+            reads.clear();
+        }
     }
 
     pub fn enable_file_guards(&mut self) {
@@ -1081,6 +1099,9 @@ impl Agent {
             config.workspace = new_root.clone();
         }
 
+        if self.workspace_root != new_root {
+            self.clear_reads();
+        }
         self.workspace_root = new_root;
         self.invalidate_snapshot_authorizer();
         // Rebuild confinement against the new root while retaining custom
@@ -1429,7 +1450,11 @@ impl Agent {
         let msgs = self.session.read().provider_messages();
         let tokens = estimate_messages(&msgs);
         if tokens >= self.auto_compact_threshold() {
-            project_compact(&msgs, &self.compaction_config()).messages
+            let projection = project_compact(&msgs, &self.compaction_config());
+            if projection.step != crate::compaction::ProjectionStep::None {
+                self.clear_reads();
+            }
+            projection.messages
         } else {
             msgs
         }
@@ -1570,6 +1595,7 @@ impl Agent {
 
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
+        self.clear_reads();
         self.messages.write().clear();
         self.session.write().clear();
     }
@@ -1778,7 +1804,12 @@ impl Agent {
                 self.deliver_background_result(&call, &result);
             }
 
-            let messages = self.request_messages_with_todo_state();
+            let mut messages = self.request_messages_with_todo_state();
+            if let Some(reads) = &self.reads {
+                if let Some(warning) = reads.stale_warning().await {
+                    messages.push(Message::user(warning));
+                }
+            }
             let mut base_system =
                 turn::append_active_skills(self.system_prompt.clone(), active_skills.as_deref());
             if self.async_tools.enabled {
@@ -2768,7 +2799,9 @@ impl Agent {
                     resolved_name,
                     call.arguments
                 );
-                if effect == ToolEffect::Read {
+                // Tracked reads must observe disk and refresh hashline visibility.
+                let tracked_read = ctx.reads.is_some() && resolved_name == "read";
+                if effect == ToolEffect::Read && !tracked_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);
                         return ToolResult::ok(&call.id, cached.content);
@@ -2795,13 +2828,13 @@ impl Agent {
 
                 if !result.is_error {
                     match effect {
-                        ToolEffect::Read => {
+                        ToolEffect::Read if !tracked_read => {
                             tool_cache.insert(cache_key, result.clone()).await;
                         }
                         ToolEffect::Write | ToolEffect::Process => {
                             tool_cache.invalidate_all();
                         }
-                        ToolEffect::Network => {}
+                        ToolEffect::Read | ToolEffect::Network => {}
                     }
                 }
 
@@ -2831,6 +2864,7 @@ impl Agent {
             return;
         }
         let archived_ids = self.session.read().ids_matching(&proj.archived);
+        self.clear_reads();
         let artifact_reference = self.archive_raven(&proj.archived);
         let summary = if proj.summary.is_empty() {
             String::new()
@@ -2879,6 +2913,7 @@ impl Agent {
         tool_ctx.os_sandbox_required = self.policy.enable_os_sandbox && self.os_sandbox.is_none();
         tool_ctx.cancellation = self.turn_cancellation.reset();
         tool_ctx.hashline_sight = Arc::clone(&self.hashline_sight);
+        tool_ctx.reads = self.reads.clone();
         tool_ctx.snapshots = self.file_snapshots.clone();
         tool_ctx.versions = self.file_versions.clone();
         tool_ctx.hunk_log = Some(Arc::clone(&self.hunk_log));
@@ -3150,6 +3185,7 @@ impl Agent {
         let removed_end = (system_end + result.removed_count).min(snapshot.len());
         let archived = snapshot[system_end..removed_end].to_vec();
         let archived_ids = self.session.read().ids_matching(&archived);
+        self.clear_reads();
         let artifact_reference = self.archive_raven(&archived);
         let summary = compacted_history_note(
             format!(

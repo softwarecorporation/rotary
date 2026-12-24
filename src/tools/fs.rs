@@ -33,10 +33,9 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         };
         let offset = parse_num_field(&args, "offset").unwrap_or(0) as usize;
         let limit = parse_num_field(&args, "limit").unwrap_or(2000) as usize;
-        let hashline = serde_json::from_str::<serde_json::Value>(&args)
-            .ok()
-            .and_then(|v| v.get("hashline").and_then(|x| x.as_bool()))
-            .unwrap_or(false);
+        let options = serde_json::from_str::<serde_json::Value>(&args).unwrap_or_default();
+        let hashline = options["hashline"].as_bool().unwrap_or(false);
+        let force = options["force"].as_bool().unwrap_or(false);
 
         let full = match resolve_path(&ctx, &path, false) {
             Ok(p) => p,
@@ -61,17 +60,34 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
                         sight.remember(&display, tagged.tag.clone(), tagged.visible.clone());
                         sight.remember(&path, tagged.tag.clone(), tagged.visible.clone());
                     }
-                    return ToolResult::ok("read", tagged.text);
+                    let mut output = tagged.text;
+                    if let Some(reads) = &ctx.reads {
+                        let complete =
+                            offset == 0 && tagged.visible.allows_range(1, tagged.line_count);
+                        reads.observe(&full, &content, None, complete, force, &mut output);
+                    }
+                    return ToolResult::ok("read", output);
                 }
                 let lines: Vec<&str> = content.lines().collect();
                 let start = offset.min(lines.len());
-                let end = (start + limit).min(lines.len());
+                let end = start.saturating_add(limit).min(lines.len());
                 let mut out = String::new();
                 for (i, line) in lines[start..end].iter().enumerate() {
                     out.push_str(&format!("{:>6}\t{}\n", start + i + 1, line));
                 }
                 if out.is_empty() {
                     out = "(empty file)".to_string();
+                }
+                if let Some(reads) = &ctx.reads {
+                    let complete = offset == 0 && end == lines.len();
+                    reads.observe(
+                        &full,
+                        &content,
+                        Some((start, end)),
+                        complete,
+                        force,
+                        &mut out,
+                    );
                 }
                 ToolResult::ok("read", out)
             }
@@ -114,8 +130,15 @@ pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         if let Some(store) = &ctx.snapshots {
             store.write().snapshot_file(&full);
         }
-        match tokio::fs::write(&full, &content).await {
+        let result = match &ctx.reads {
+            Some(reads) => reads.write(&full, &content).await,
+            None => tokio::fs::write(&full, &content).await,
+        };
+        match result {
             Ok(_) => {
+                if let Some(reads) = &ctx.reads {
+                    reads.forget(&full);
+                }
                 debug!("wrote {} bytes to {}", content.len(), full.display());
                 ToolResult::ok(
                     "write",
@@ -174,7 +197,12 @@ pub(crate) fn exec_edit(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         }
         let new_content = content.replacen(&old_string, &new_string, 1);
         match tokio::fs::write(&full, &new_content).await {
-            Ok(_) => ToolResult::ok("edit", format!("edited {path}")),
+            Ok(_) => {
+                if let Some(reads) = &ctx.reads {
+                    reads.forget(&full);
+                }
+                ToolResult::ok("edit", format!("edited {path}"))
+            }
             Err(e) => ToolResult::err("edit", format!("write failed: {e}")),
         }
     })
@@ -236,6 +264,9 @@ pub(crate) fn exec_hashline_edit(ctx: Arc<ToolContext>, args: String) -> ToolFut
                 }
                 match tokio::fs::write(&full, &next).await {
                     Ok(_) => {
+                        if let Some(reads) = &ctx.reads {
+                            reads.forget(&full);
+                        }
                         ctx.hashline_sight.write().forget(&path);
                         let display = full
                             .strip_prefix(&ctx.workspace_root)
