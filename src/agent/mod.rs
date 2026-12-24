@@ -1869,15 +1869,6 @@ impl Agent {
                 self.deliver_background_result(&call, &result);
             }
 
-            if iteration > 0 {
-                ctx.cancellation
-                    .canceled()
-                    .map_err(|_| AgentError::Cancelled)?;
-                for text in self.steering.take_pending() {
-                    self.record_message(Message::user(text));
-                }
-            }
-            let messages = self.request_messages_with_todo_state();
             let mut base_system =
                 turn::append_active_skills(self.system_prompt.clone(), active_skills.as_deref());
             if self.async_tools.enabled {
@@ -1920,7 +1911,10 @@ impl Agent {
             };
 
             let tool_definitions = self.model_tool_definitions();
-            self.audit_prompt(&messages, &system, &tool_definitions);
+            #[cfg(feature = "providers")]
+            let mut messages = Vec::new();
+            #[cfg(not(feature = "providers"))]
+            let messages = self.request_messages_with_todo_state();
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -1938,20 +1932,35 @@ impl Agent {
                 use crate::provider::StreamEvent;
                 use futures::StreamExt;
                 let mut attempts = 0;
-                let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
-                    self.model_registry
-                        .supports_reasoning_effort_for(provider.id(), &self.model)
-                });
                 'stream_attempt: loop {
                     let result = ctx
                         .cancellation
-                        .run(provider.stream(
-                            &messages,
-                            &system,
-                            &self.model,
-                            &tool_definitions,
-                            reasoning_effort,
-                        ))
+                        .run(async {
+                            // Cancellation can skip this poll entirely. Commit steering only
+                            // here, and reuse the same request for transient retries.
+                            if attempts == 0 {
+                                if iteration > 0 {
+                                    for text in self.steering.take_pending() {
+                                        self.record_message(Message::user(text));
+                                    }
+                                }
+                                messages = self.request_messages_with_todo_state();
+                                self.audit_prompt(&messages, &system, &tool_definitions);
+                            }
+                            let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
+                                self.model_registry
+                                    .supports_reasoning_effort_for(provider.id(), &self.model)
+                            });
+                            provider
+                                .stream(
+                                    &messages,
+                                    &system,
+                                    &self.model,
+                                    &tool_definitions,
+                                    reasoning_effort,
+                                )
+                                .await
+                        })
                         .await
                         .map_err(|_| AgentError::Cancelled)?;
                     let mut stream = match result {
@@ -2031,7 +2040,8 @@ impl Agent {
 
             #[cfg(not(feature = "providers"))]
             {
-                let _ = (&provider, &messages, &system);
+                self.audit_prompt(&messages, &system, &tool_definitions);
+                let _ = &provider;
                 assistant_content =
                     "[providers feature not enabled — enable with --features providers]"
                         .to_string();
@@ -2244,10 +2254,12 @@ impl Agent {
                     });
                     if !matches!(decision, PlanDecision::Approve) {
                         for call in &tool_calls {
-                            self.record_message(Message::tool(
+                            let result = ToolResult::err(
                                 &call.id,
                                 "Error: tool not run because the plan was not approved.",
-                            ));
+                            );
+                            self.record_message(Message::tool(&result.id, &result.content));
+                            self.emit(Event::ToolExecutionEnd(result));
                         }
                     }
                     match decision {
@@ -4860,6 +4872,37 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn cancellation_at_message_start_keeps_unsent_steering() {
+        let (mut agent, _, calls) = looping_agent(1);
+        let cancellation = agent.cancellation_handle();
+        let steering = agent.steering_handle();
+        let starts = AtomicUsize::new(0);
+        agent.subscribe(move |event| {
+            if let Event::MessageStart {
+                role: Role::Assistant,
+            } = event
+            {
+                match starts.fetch_add(1, Ordering::SeqCst) {
+                    0 => steering.push("queued".into()),
+                    1 => cancellation.cancel(),
+                    _ => (),
+                }
+            }
+        });
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.steering_handle().take_pending(), ["queued"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "queued"));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn append_message_is_seen_mid_turn() {
         let registry = ToolRegistry::new();
         registry.register(
@@ -5252,6 +5295,13 @@ mod tests {
             "wrong approach".into(),
         ))));
         let seen = event_sink(&mut agent);
+        let results = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&results);
+        agent.subscribe(move |event| {
+            if let Event::ToolExecutionEnd(result) = event {
+                sink.lock().push(result.clone());
+            }
+        });
         agent.prompt("go").await.unwrap();
 
         assert_eq!(
@@ -5265,6 +5315,11 @@ mod tests {
         assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert!(history[2].content.starts_with("Error:"));
         assert_eq!(history[3].role, Role::User);
+        let results = results.lock();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        assert_eq!(results[0].id, "call_1");
+        assert_eq!(results[0].content, history[2].content);
         assert!(
             message_texts(&agent)
                 .iter()
