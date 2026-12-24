@@ -2356,7 +2356,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
     ) -> Vec<ToolResult> {
-        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled)
+        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled, None)
             .await
     }
 
@@ -2368,9 +2368,10 @@ impl Agent {
         &self,
         calls: &[ToolCall],
         ctx: &Arc<ToolContext>,
+        staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let mut background = BackgroundQueue::new();
-        self.execute_tools_inner(calls, ctx, &mut background, false)
+        self.execute_tools_inner(calls, ctx, &mut background, false, staged)
             .await
     }
 
@@ -2380,6 +2381,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
         allow_hedge: bool,
+        mut staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let classified: Vec<(String, String, ToolEffect)> = calls
             .iter()
@@ -2482,7 +2484,13 @@ impl Agent {
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
                 let tool_cache = self.tool_cache.clone();
-                let reads = self.reads.clone();
+                // Pipeline reads are provisional. Writes still consult the live tracker.
+                let reads = match staged.as_deref_mut() {
+                    Some(steps) if normalize_tool_name(&call.name) == "read" => {
+                        Some(steps.entry(original.id.clone()).or_default().clone())
+                    }
+                    _ => self.reads.clone(),
+                };
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
@@ -3931,6 +3939,7 @@ mod tests {
                     },
                 ],
                 &ctx,
+                None,
             )
             .await;
         assert!(results.iter().all(|result| {

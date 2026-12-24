@@ -18,6 +18,8 @@ pub(crate) fn current() -> Option<Arc<ReadTracker>> {
 #[derive(Default)]
 pub(crate) struct ReadTracker(Mutex<BTreeMap<PathBuf, Observation>>);
 
+pub(super) type PipelineReads = std::collections::HashMap<String, Arc<ReadTracker>>;
+
 #[derive(Default)]
 struct Observation {
     digest: String,
@@ -40,6 +42,19 @@ impl ReadTracker {
 
     pub fn forget(&self, path: &Path) {
         self.0.lock().remove(path);
+    }
+
+    pub(super) fn publish(&self, staged: &Self) {
+        let mut files = self.0.lock();
+        for (path, read) in std::mem::take(&mut *staged.0.lock()) {
+            let file = files.entry(path).or_default();
+            if file.digest == read.digest {
+                file.seen_lines.extend(read.seen_lines);
+                file.ranges.extend(read.ranges);
+            } else {
+                *file = read;
+            }
+        }
     }
 
     pub fn observe(
@@ -205,6 +220,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hidden_pipeline_reads_neither_authorize_writes_nor_suppress_reads() {
+        for select in [r#"{"step":"other"}"#, r#"{"step":"file","max_bytes":10}"#] {
+            let (dir, mut agent) = fixture();
+            agent.set_read_tracking_enabled(true);
+            let plan = format!(
+                r#"{{"steps":[
+                    {{"id":"file","tool":"read_file","arguments":{READ}}},
+                    {{"id":"other","tool":"read","arguments":{{"path":"missing"}}}}
+                ],"output":{{"select":[{select}]}}}}"#
+            );
+            let result = run(&agent, "tool_pipeline", &plan).await;
+            assert!(!result.is_error, "{}", result.content);
+            assert!(!result.content.contains("three"));
+            assert!(run(&agent, "write", WRITE).await.is_error, "{select}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("a")).unwrap(),
+                "one\ntwo\nthree\n"
+            );
+            assert!(run(&agent, "read", READ).await.content.contains("three"));
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_read_only_authorizes_writes_after_delivery() {
+        let (_dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let plan = format!(
+            r#"{{"steps":[
+                {{"id":"file","tool":"read","arguments":{READ}}},
+                {{"id":"overwrite","tool":"write","arguments":{WRITE}}}
+            ],"output":{{"select":[{{"step":"file"}},{{"step":"overwrite"}}]}}}}"#
+        );
+        let result = run(&agent, "tool_pipeline", &plan).await;
+        assert!(result.content.contains("three"), "{}", result.content);
+        assert!(
+            result.content.contains("Read the full file"),
+            "{}",
+            result.content
+        );
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+    }
+
+    #[tokio::test]
     async fn spawned_agent_dispatch_tracks_reads_without_modifying_tool_context() {
         let (dir, mut agent) = fixture();
         agent.set_read_tracking_enabled(true);
@@ -223,6 +281,7 @@ mod tests {
                     call("write", WRITE),
                 ],
                 &ctx,
+                None,
             )
             .await;
         assert!(results[0].is_error);
