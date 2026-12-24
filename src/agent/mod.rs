@@ -1453,6 +1453,7 @@ impl Agent {
                 .as_deref()
                 .map_or(0, crate::compaction::estimate_tokens);
             config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
         }
         if tokens >= config.trigger_threshold {
             project_compact(&msgs, &config).messages
@@ -4561,6 +4562,19 @@ mod tests {
     }
 
     #[test]
+    fn request_caps_recent_history_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(2_700));
+        agent.append_message(Message::assistant("a".repeat(500)));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(latest.clone());
+        assert_eq!(estimate_messages(&agent.projected_history()), 200);
+        assert_eq!(agent.request_messages(), [latest]);
+    }
+
+    #[test]
     fn request_preserves_oversized_tool_batch_after_system_reservation() {
         let mut agent = Agent::new();
         agent.auto_compact_after = 1_000;
@@ -4600,7 +4614,7 @@ mod tests {
         agent.append_message(Message::tool("x", "ok"));
         let steer = Message::user("q".repeat(900));
         agent.append_message(steer.clone());
-        assert_eq!(agent.request_messages(), [steer.clone()]);
+        assert_eq!(agent.request_messages(), std::slice::from_ref(&steer));
         agent.append_message(Message::user("also"));
         assert_eq!(agent.request_messages(), [steer, Message::user("also")]);
     }
