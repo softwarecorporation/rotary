@@ -2475,6 +2475,8 @@ impl Agent {
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
                 let handle = tokio::spawn(async move {
                     #[cfg(feature = "script")]
                     let _script_dispatch = script_dispatch;
@@ -2489,6 +2491,8 @@ impl Agent {
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        checkpoint,
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2655,6 +2659,8 @@ impl Agent {
             &call,
             ctx,
             &self.extra_allowed_tools,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.checkpoints.as_ref().and_then(|j| j.active.clone()),
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
@@ -2722,6 +2728,9 @@ impl Agent {
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
+        #[cfg(any(target_os = "linux", target_os = "macos"))] checkpoint: Option<
+            file_checkpoint::Turn,
+        >,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2804,7 +2813,10 @@ impl Agent {
                     // dispatches the bounded declarative plan below.
                     ToolResult::ok(&call.id, "")
                 } else {
-                    match tools.execute(&resolved_name, ctx, &call.arguments).await {
+                    let execute = tools.execute(&resolved_name, ctx, &call.arguments);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let execute = file_checkpoint::CURRENT.scope(checkpoint, execute);
+                    match execute.await {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }
@@ -2901,10 +2913,6 @@ impl Agent {
         tool_ctx.cancellation = self.turn_cancellation.reset();
         tool_ctx.hashline_sight = Arc::clone(&self.hashline_sight);
         tool_ctx.snapshots = self.file_snapshots.clone();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            tool_ctx.checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
-        }
         tool_ctx.versions = self.file_versions.clone();
         tool_ctx.hunk_log = Some(Arc::clone(&self.hunk_log));
         tool_ctx.worktree_claim = self.worktree_claim.clone();

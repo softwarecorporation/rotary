@@ -15,10 +15,20 @@ use std::sync::Arc;
 
 const MAX_FILE: usize = 1024 * 1024;
 
+tokio::task_local! {
+    pub(super) static CURRENT: Option<Turn>;
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Image {
     text: Arc<str>,
     mode: u32,
+    owner: (u32, u32),
+}
+
+enum Observation {
+    Excluded,
+    Eligible(Option<Image>),
 }
 
 struct Change {
@@ -37,6 +47,8 @@ struct History {
 struct Workspace {
     path: PathBuf,
     directory: File,
+    retained: Mutex<Vec<PathBuf>>,
+    remove_backup: fn(&File, &Path, AtFlags) -> rustix::io::Result<()>,
 }
 
 impl Workspace {
@@ -123,11 +135,21 @@ impl Agent {
                     Mode::empty(),
                 )?),
                 path: root,
+                retained: Mutex::default(),
+                remove_backup: |dir, name, flags| unlinkat(dir, name, flags),
             }),
             history: Default::default(),
             active: None,
         });
         Ok(())
+    }
+
+    /// Drain absolute paths of backups retained after a committed change or
+    /// a conflicting rollback. Inspect these before deleting them.
+    pub fn take_file_checkpoint_backups(&self) -> Vec<PathBuf> {
+        self.checkpoints
+            .as_ref()
+            .map_or_else(Vec::new, |j| std::mem::take(&mut *j.root.retained.lock()))
     }
 
     /// Return (undoable, redoable) counts of prompts with eligible changes.
@@ -331,7 +353,7 @@ impl ToolContext {
         source: Option<&str>,
         next: &str,
     ) -> Option<io::Result<()>> {
-        let turn = self.checkpoint.as_ref()?;
+        let turn = CURRENT.try_with(Clone::clone).ok()??;
         let path = full.strip_prefix(&turn.root.path).ok()?;
         let requested = Path::new(requested);
         let relative = if requested.is_absolute() {
@@ -342,6 +364,7 @@ impl ToolContext {
         } else {
             requested
         };
+        let relative = relative.strip_prefix(".").unwrap_or(relative);
         if relative != path || !eligible(path) || !safe_text(next) {
             return None;
         }
@@ -352,8 +375,14 @@ impl ToolContext {
         if !git_visible(&turn.root.path, path) {
             return None;
         }
-        let before = match Target::open(&turn.root, path).and_then(|target| target.read()) {
-            Ok(before) => before,
+        let target = match Target::open(&turn.root, path) {
+            Ok(target) => target,
+            Err(e) => return Some(Err(e)),
+        };
+        let before = match target.observe() {
+            Ok(Observation::Eligible(before)) => before,
+            Ok(Observation::Excluded) if !changes.contains_key(path) => return None,
+            Ok(Observation::Excluded) => return Some(Err(conflict(path))),
             Err(e) => return Some(Err(e)),
         };
         if source.is_some_and(|src| before.as_ref().is_none_or(|i| &*i.text != src))
@@ -367,6 +396,7 @@ impl ToolContext {
         let after = Some(Image {
             text: next.into(),
             mode: before.as_ref().map_or(0o600, |i| i.mode),
+            owner: target.owner,
         });
         if before == after {
             return Some(Ok(()));
@@ -388,6 +418,8 @@ impl ToolContext {
 struct Target<'a> {
     dir: File,
     name: &'a Path,
+    full: PathBuf,
+    owner: (u32, u32),
 }
 
 impl<'a> Target<'a> {
@@ -403,38 +435,95 @@ impl<'a> Target<'a> {
                 return Err(conflict(path));
             }
         }
+        let parent = dir.metadata()?;
+        let gid = if cfg!(target_os = "macos") || parent.mode() & 0o2000 != 0 {
+            parent.gid()
+        } else {
+            rustix::process::getegid().as_raw()
+        };
         Ok(Self {
             dir,
             name: Path::new(path.file_name().ok_or_else(|| conflict(path))?),
+            full: root.path.join(path),
+            owner: (rustix::process::geteuid().as_raw(), gid),
         })
     }
 
     fn read(&self) -> io::Result<Option<Image>> {
+        match self.observe()? {
+            Observation::Eligible(image) => Ok(image),
+            Observation::Excluded => Err(conflict(&self.full)),
+        }
+    }
+
+    fn observe(&self) -> io::Result<Observation> {
         // A directory rename must not bypass the file's write permissions.
         let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = match openat(&self.dir, self.name, flags, Mode::empty()) {
             Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::NOENT) => return Ok(Observation::Eligible(None)),
             Err(e) => return Err(e.into()),
         };
         let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.nlink() != 1
+        if !meta.is_file() {
+            return Err(conflict(self.name));
+        }
+        if meta.nlink() != 1
             || meta.len() > MAX_FILE as u64
             || meta.mode() & 0o7000 != 0
+            || (meta.uid(), meta.gid()) != self.owner
+            || !plain_metadata(&file, &self.full)?
         {
+            return Ok(Observation::Excluded);
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() != meta.len() as usize {
             return Err(conflict(self.name));
         }
-        let mut text = String::new();
-        file.take(MAX_FILE as u64 + 1).read_to_string(&mut text)?;
-        if text.len() != meta.len() as usize {
-            return Err(conflict(self.name));
-        }
-        Ok(Some(Image {
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(Observation::Excluded);
+        };
+        Ok(Observation::Eligible(Some(Image {
             text: text.into(),
             mode: meta.mode() & 0o777,
-        }))
+            owner: self.owner,
+        })))
     }
+}
+
+// Linux exposes POSIX ACLs as xattrs. Darwin stores ACLs separately, so
+// check the inode and reject any ACL entries or flags reported by system ls.
+#[cfg(target_os = "linux")]
+fn plain_metadata(file: &File, _: &Path) -> io::Result<bool> {
+    Ok(rustix::fs::flistxattr_query(file)? == 0)
+}
+
+#[cfg(target_os = "macos")]
+fn plain_metadata(file: &File, path: &Path) -> io::Result<bool> {
+    let mut attrs = [0; 1024];
+    let Ok(len) = rustix::fs::flistxattr(file, &mut attrs[..]) else {
+        return Ok(false);
+    };
+    if attrs[..len]
+        .split(|b| *b == 0)
+        .any(|attr| !attr.is_empty() && attr != b"com.apple.provenance")
+    {
+        return Ok(false);
+    }
+    let output = Command::new("/bin/ls")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .arg("-ldienO")
+        .arg(path)
+        .output()?;
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut fields = listing.split_ascii_whitespace();
+    Ok(output.status.success()
+        && output.stderr.is_empty()
+        && listing.lines().count() == 1
+        && fields.next().and_then(|n| n.parse::<u64>().ok()) == Some(file.metadata()?.ino())
+        && fields.nth(4) == Some("-"))
 }
 
 fn replace(
@@ -454,10 +543,17 @@ fn replace(
     if let Some(image) = to {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let mut file = File::from(openat(dir, &staged, flags, Mode::from_raw_mode(0o600))?);
-        if let Err(e) = file
-            .write_all(image.text.as_bytes())
-            .and_then(|_| file.set_permissions(Permissions::from_mode(image.mode)))
-        {
+        let prepare = (|| -> io::Result<()> {
+            let meta = file.metadata()?;
+            if (meta.uid(), meta.gid()) != image.owner
+                || !plain_metadata(&file, &target.full.with_file_name(&staged))?
+            {
+                return Err(conflict(path));
+            }
+            file.write_all(image.text.as_bytes())?;
+            file.set_permissions(Permissions::from_mode(image.mode))
+        })();
+        if let Err(e) = prepare {
             let _ = unlinkat(dir, &staged, AtFlags::empty());
             return Err(e);
         }
@@ -470,6 +566,8 @@ fn replace(
             let old = Target {
                 dir: dir.try_clone()?,
                 name: &backup,
+                full: target.full.with_file_name(&backup),
+                owner: target.owner,
             };
             if old.read()? != *from {
                 return Err(conflict(path));
@@ -485,6 +583,8 @@ fn replace(
             let _ = unlinkat(dir, &staged, AtFlags::empty());
         }
         if moved && move_new(&backup, target.name).is_err() {
+            let backup = target.full.with_file_name(&backup);
+            root.retained.lock().push(backup.clone());
             return Err(io::Error::other(format!(
                 "conflict at {}; original retained as {}",
                 path.display(),
@@ -492,7 +592,13 @@ fn replace(
             )));
         }
     } else if moved {
-        unlinkat(dir, &backup, AtFlags::empty())?;
+        // The new state is already visible. Cleanup cannot change commit
+        // status: the caller must journal this write and include it in rollback.
+        if let Err(error) = (root.remove_backup)(dir, &backup, AtFlags::empty()) {
+            let backup = target.full.with_file_name(&backup);
+            tracing::warn!(path = %backup.display(), %error, "file checkpoint backup retained");
+            root.retained.lock().push(backup);
+        }
     }
     result
 }
@@ -513,6 +619,10 @@ mod tests {
             .success());
         let mut agent = Agent::new();
         agent.set_workspace_root(dir.path());
+        let tools = crate::agent::ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        agent.set_policy(crate::permissions::Policy::full_access());
         agent.enable_file_checkpoints().unwrap();
         (dir, agent)
     }
@@ -520,11 +630,81 @@ mod tests {
     async fn write_turn(agent: &mut Agent, files: &[(&str, &str)]) {
         let _guard = agent.checkpoints.as_mut().unwrap().begin();
         let ctx = Arc::new(agent.tool_context());
-        for (path, content) in files {
-            let args = serde_json::json!({"path":path,"content":content});
-            let result = crate::tools::fs::exec_write(ctx.clone(), args.to_string()).await;
+        let calls: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(id, (path, content))| crate::agent::ToolCall {
+                id: id.to_string(),
+                name: "write".into(),
+                arguments: serde_json::json!({"path":path,"content":content}).to_string(),
+            })
+            .collect();
+        for result in agent.execute_tools_sync(&calls, &ctx).await {
             assert!(!result.is_error, "{}", result.content);
         }
+    }
+
+    #[tokio::test]
+    async fn retained_backups_do_not_lose_committed_writes_or_cursor_updates() {
+        let (dir, mut agent) = setup();
+        let workspace = Arc::get_mut(&mut agent.checkpoints.as_mut().unwrap().root).unwrap();
+        workspace.remove_backup = |_, _, _| Err(rustix::io::Errno::ACCESS);
+        let file = dir.path().join("file");
+        fs::write(&file, "original").unwrap();
+        write_turn(&mut agent, &[("./file", "modified")]).await;
+        assert_eq!(agent.preview_undo(1).unwrap(), [Path::new("file")]);
+        agent.undo(1).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(agent.file_checkpoint_counts(), (0, 1));
+        let backups = agent.take_file_checkpoint_backups();
+        assert_eq!(backups.len(), 2);
+        assert!(backups.iter().all(|path| path.is_absolute()));
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&backups[1]).unwrap(), "modified");
+        assert!(agent.take_file_checkpoint_backups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn excluded_files_use_normal_writes_but_cannot_be_restored_over() {
+        let (dir, mut agent) = setup();
+        let root = dir.path();
+        fs::write(root.join("large"), vec![b'a'; MAX_FILE + 1]).unwrap();
+        fs::write(root.join("binary"), [0xff]).unwrap();
+        fs::write(root.join("linked"), "old").unwrap();
+        fs::hard_link(root.join("linked"), root.join("alias")).unwrap();
+        write_turn(
+            &mut agent,
+            &[("large", "ok"), ("binary", "ok"), ("linked", "ok")],
+        )
+        .await;
+        for name in ["large", "binary", "linked", "alias"] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "ok");
+        }
+        assert_eq!(agent.file_checkpoint_counts(), (0, 0));
+        write_turn(&mut agent, &[("binary", "now eligible")]).await;
+        fs::write(root.join("binary"), [0xff]).unwrap();
+        assert!(agent.undo(1).is_err());
+        assert_eq!(fs::read(root.join("binary")).unwrap(), [0xff]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn acl_is_preserved_on_write_and_blocks_restore() {
+        let (dir, mut agent) = setup();
+        let file = dir.path().join("file");
+        write_turn(&mut agent, &[("file", "created")]).await;
+        assert!(Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        assert!(agent.undo(1).is_err());
+        let ino = file.metadata().unwrap().ino();
+        write_turn(&mut agent, &[("file", "ordinary")]).await;
+        assert_eq!(file.metadata().unwrap().ino(), ino);
+        assert_eq!(agent.file_checkpoint_counts(), (1, 0));
+        assert_eq!(fs::read_to_string(file).unwrap(), "ordinary");
     }
 
     #[tokio::test]
@@ -587,15 +767,22 @@ mod tests {
         let ctx = agent.tool_context();
         let file = dir.path().canonicalize().unwrap().join("file");
         fs::write(&file, "mine").unwrap();
+        CURRENT
+            .scope(Some(guard.turn.clone()), async {
+                assert!(ctx
+                    .checkpoint_write("file", &file, Some("stale"), "next")
+                    .unwrap()
+                    .is_err());
+                drop(guard);
+                assert!(ctx
+                    .checkpoint_write("file", &file, None, "late")
+                    .unwrap()
+                    .is_err());
+            })
+            .await;
         assert!(ctx
-            .checkpoint_write("file", &file, Some("stale"), "next")
-            .unwrap()
-            .is_err());
-        drop(guard);
-        assert!(ctx
-            .checkpoint_write("file", &file, None, "late")
-            .unwrap()
-            .is_err());
+            .checkpoint_write("file", &file, None, "outside")
+            .is_none());
         assert_eq!(fs::read_to_string(file).unwrap(), "mine");
         assert_eq!(agent.file_checkpoint_counts(), (0, 0));
     }
