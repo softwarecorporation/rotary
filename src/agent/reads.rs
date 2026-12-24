@@ -462,9 +462,11 @@ mod tests {
         agent.auto_compact_after = 50;
         for _ in 0..20 {
             agent.record_message(crate::agent::Message::user("old".repeat(80)));
+            agent.record_message(crate::agent::Message::assistant("done"));
         }
         assert!(run(&agent, "read", READ).await.content.contains("one"));
         agent.compact("test");
+        assert!(agent.request_messages().len() < 40);
         assert!(run(&agent, "write", WRITE).await.is_error);
         assert!(run(&agent, "read", READ).await.content.contains("one"));
     }
