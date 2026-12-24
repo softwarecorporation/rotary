@@ -6,6 +6,7 @@
 //! (stable event ordering, bounded tool recursion).
 
 mod pipeline;
+mod progressive_mcp;
 mod tool_types;
 mod turn;
 pub use tool_types::*;
@@ -610,6 +611,7 @@ pub struct Agent {
         Option<crate::autoresearch_controller::AutoresearchControllerHandle>,
     /// Extra tool names the host added after scope selection (MCP, plugins).
     extra_allowed_tools: Vec<String>,
+    progressive_mcp: Option<Arc<progressive_mcp::Discovery>>,
     pub sandbox: Option<Arc<crate::sandbox::SandboxManager>>,
     pub os_sandbox: Option<Arc<crate::sandbox::OsSandboxRunner>>,
     #[cfg(feature = "ipc")]
@@ -707,6 +709,7 @@ impl Agent {
             #[cfg(feature = "autoresearch")]
             autoresearch_controller: None,
             extra_allowed_tools: Vec::new(),
+            progressive_mcp: None,
             sandbox: None,
             os_sandbox: None,
             #[cfg(feature = "ipc")]
@@ -847,6 +850,9 @@ impl Agent {
     }
 
     pub fn set_tools(&mut self, tools: ToolRegistry) {
+        if let Some(discovery) = &self.progressive_mcp {
+            discovery.clear();
+        }
         self.tools = Arc::new(tools);
     }
 
@@ -1572,6 +1578,9 @@ impl Agent {
     pub fn clear_messages(&self) {
         self.messages.write().clear();
         self.session.write().clear();
+        if let Some(discovery) = &self.progressive_mcp {
+            discovery.clear();
+        }
     }
 
     /// Shared handle to the live message projection.
@@ -1820,7 +1829,7 @@ impl Agent {
                 system
             };
 
-            let tool_definitions = self.tools.definitions();
+            let tool_definitions = self.model_tool_definitions();
             self.audit_prompt(&messages, &system, &tool_definitions);
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
@@ -2452,6 +2461,7 @@ impl Agent {
                 let authorizer = self.authorizer.clone();
                 let tool_cache = self.tool_cache.clone();
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
+                let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
                 let handle = tokio::spawn(async move {
@@ -2468,6 +2478,7 @@ impl Agent {
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
+                        discovery.as_deref(),
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2634,6 +2645,7 @@ impl Agent {
             &call,
             ctx,
             &self.extra_allowed_tools,
+            self.progressive_mcp.as_deref(),
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
@@ -2701,6 +2713,7 @@ impl Agent {
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
+        discovery: Option<&progressive_mcp::Discovery>,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2761,6 +2774,22 @@ impl Agent {
                 ToolResult::approval_required(&call.id)
             }
             Decision::Allow => {
+                if let Some(discovery) =
+                    discovery.filter(|_| !tools.contains(progressive_mcp::NAME))
+                {
+                    if resolved_name == progressive_mcp::NAME {
+                        let mut result =
+                            discovery.run(tools, scope_profile, extra_allowed_tools, call);
+                        result.content = crate::secrets::Redactor::new().redact(&result.content);
+                        return result;
+                    }
+                    if discovery.deferred(&resolved_name) {
+                        return ToolResult::err(
+                            &call.id,
+                            "Load this tool with mcp__discover first",
+                        );
+                    }
+                }
                 let effect = tools.effect_of(&resolved_name);
                 let cache_key = format!(
                     "{}:{}:{}",

@@ -1,0 +1,306 @@
+//! Session-local schema selection. The shared registry remains authoritative.
+use super::{mode, Agent, Profile, RwLock, ToolCall, ToolRegistry, ToolResult};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+pub(super) const NAME: &str = "mcp__discover";
+const PAGE: usize = 20;
+
+#[derive(Default)]
+pub(super) struct Discovery {
+    loaded: RwLock<HashSet<String>>,
+}
+
+fn qualified(name: &str) -> bool {
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
+impl Agent {
+    /// Defer `mcp__server__tool` schemas until selected via `mcp__discover`.
+    /// Off by default. Clearing messages, replacing tools or disabling discovery
+    /// forgets selections. A host registration under `mcp__discover` wins and
+    /// leaves the registry eager. The discovery call uses normal tool gates.
+    pub fn set_progressive_mcp(&mut self, enabled: bool) {
+        if enabled {
+            self.progressive_mcp.get_or_insert_with(Default::default);
+        } else {
+            self.progressive_mcp = None;
+        }
+    }
+
+    pub(super) fn model_tool_definitions(&self) -> Vec<Value> {
+        let Some(discovery) = self
+            .progressive_mcp
+            .as_ref()
+            .filter(|_| !self.tools.contains(NAME))
+        else {
+            return self.tools.definitions();
+        };
+        let allowed = |name: &str| {
+            self.scope_profile.as_ref().is_none_or(|profile| {
+                mode::tool_allowed_with_extra(profile, &self.extra_allowed_tools, name)
+            })
+        };
+        let mut count = 0;
+        let loaded = discovery.loaded.read();
+        let mut definitions = self.tools.filtered_definitions(|name| {
+            if !qualified(name) {
+                return true;
+            }
+            if !allowed(name) {
+                return false;
+            }
+            count += 1;
+            loaded.contains(name)
+        });
+        if count > 0 && allowed(NAME) {
+            let pos = definitions.partition_point(|d| d["name"].as_str().is_some_and(|n| n < NAME));
+            definitions.insert(pos, json!({
+                "name": NAME,
+                "description": format!("Search {count} MCP tools by name or description (empty query lists tools). Pass exact names in load to expose their schemas next turn, then call them directly. Does not execute them."),
+                "parameters": {"type":"object", "additionalProperties":false, "properties":{
+                    "query":{"type":"string"}, "offset":{"type":"integer","minimum":0},
+                    "load":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":PAGE}
+                }}
+            }));
+        }
+        definitions
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Request {
+    query: String,
+    offset: usize,
+    load: Option<Vec<String>>,
+}
+
+impl Discovery {
+    pub(super) fn clear(&self) {
+        self.loaded.write().clear();
+    }
+
+    pub(super) fn deferred(&self, name: &str) -> bool {
+        qualified(name) && !self.loaded.read().contains(name)
+    }
+
+    pub(super) fn run(
+        &self,
+        tools: &ToolRegistry,
+        profile: Option<&Profile>,
+        extra: &[String],
+        call: &ToolCall,
+    ) -> ToolResult {
+        let Ok(request) = serde_json::from_str::<Request>(&call.arguments) else {
+            return ToolResult::err(
+                &call.id,
+                "Expected query and optional offset, or load with exact MCP names",
+            );
+        };
+        let eligible = |name: &str| {
+            qualified(name) && profile.is_none_or(|p| mode::tool_allowed_with_extra(p, extra, name))
+        };
+        if let Some(names) = request.load {
+            if !(1..=PAGE).contains(&names.len())
+                || names.iter().any(|n| !eligible(n) || !tools.contains(n))
+            {
+                return ToolResult::err(
+                    &call.id,
+                    "Expected 1–20 registered, in-scope MCP tool names",
+                );
+            }
+            self.loaded.write().extend(names);
+            return ToolResult::ok(
+                &call.id,
+                "Schemas loaded. Call the selected tools directly.",
+            );
+        }
+
+        let query = request.query.to_lowercase();
+        let mut matches = tools.names().into_iter().filter(|n| eligible(n)).filter_map(|name| {
+            let description = tools.description(&name)?;
+            let text = format!("{name} {description}").to_lowercase();
+            query.split_whitespace().all(|term| text.contains(term)).then(|| {
+                json!({"name":name, "description":description.chars().take(120).collect::<String>()})
+            })
+        }).skip(request.offset);
+        let results: Vec<_> = matches.by_ref().take(PAGE).collect();
+        let next = matches.next().map(|_| request.offset + PAGE);
+        ToolResult::ok(
+            &call.id,
+            json!({"tools":results,"next_offset":next}).to_string(),
+        )
+    }
+}
+
+#[cfg(all(test, feature = "providers"))]
+mod tests {
+    use super::*;
+    use crate::agent::{ToolDefinition, ToolEffect};
+    use crate::hooks::{HookDecision, HookEvent, HookRegistry};
+    use crate::mode::Scope;
+    use crate::permissions::Policy;
+    use crate::provider::{Message, Provider, ProviderError, StreamEvent, StreamResult};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    const TARGET: &str = "mcp__tickets__lookup";
+
+    #[derive(Default)]
+    struct Recorder {
+        calls: Vec<(&'static str, Value)>,
+        requests: Mutex<Vec<(Vec<Value>, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for Recorder {
+        fn id(&self) -> &str {
+            "recorder"
+        }
+        fn name(&self) -> &str {
+            self.id()
+        }
+
+        async fn stream(
+            &self,
+            messages: &[Message],
+            _: &Option<String>,
+            _: &str,
+            tools: &[Value],
+            _: Option<&str>,
+        ) -> Result<StreamResult, ProviderError> {
+            let mut requests = self.requests.lock();
+            let i = requests.len();
+            requests.push((tools.to_vec(), messages.last().unwrap().content.clone()));
+            let event = match self.calls.get(i) {
+                Some((name, args)) => StreamEvent::ToolCall(ToolCall {
+                    id: format!("call_{i}"),
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                }),
+                None => StreamEvent::Delta("done".into()),
+            };
+            Ok(Box::new(futures::stream::iter([
+                Ok(event),
+                Ok(StreamEvent::Done),
+            ])))
+        }
+    }
+
+    fn setup(calls: Vec<(&'static str, Value)>) -> (Agent, Arc<Recorder>) {
+        let mut agent = Agent::new();
+        agent.set_policy(Policy::full_access());
+        let recorder = Arc::new(Recorder {
+            calls,
+            ..Default::default()
+        });
+        agent.set_provider(recorder.clone());
+        for name in (0..100).map(|i| format!("mcp__docs__item{i:03}")).chain([
+            TARGET.into(),
+            "read".into(),
+            "write".into(),
+        ]) {
+            let description = if name == TARGET {
+                "Resolve incidents"
+            } else {
+                "Other"
+            };
+            agent.tools.register(
+                ToolDefinition::new_fn(
+                    name,
+                    description,
+                    r#"{"type":"object","properties":{"ticket_id":{"type":"string"}}}"#,
+                    |_, _| Box::pin(async { ToolResult::ok("id", "executed") }),
+                )
+                .with_effect(ToolEffect::Network),
+            );
+        }
+        (agent, recorder)
+    }
+
+    fn names(tools: &[Value]) -> Vec<&str> {
+        tools.iter().map(|t| t["name"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn provider_sees_only_selected_schemas_until_clear() {
+        let (mut agent, recorder) = setup(vec![
+            (NAME, json!({"query":"INCIDENTS"})),
+            (NAME, json!({"load":[TARGET]})),
+            (TARGET, json!({"ticket_id":"42"})),
+        ]);
+        agent.set_progressive_mcp(true);
+        agent.prompt("check").await.unwrap();
+        agent.clear_messages();
+        agent.prompt("again").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(names(&requests[0].0), [NAME, "read", "write"]);
+        assert_eq!(requests[1].0, requests[0].0);
+        assert!(requests[1].1.contains(TARGET));
+        assert!(!requests[1].1.contains("mcp__docs"));
+        assert!(!requests[1].1.contains("ticket_id"));
+        assert_eq!(names(&requests[2].0), [NAME, TARGET, "read", "write"]);
+        assert_eq!(
+            requests[2].0[1]["parameters"]["properties"]["ticket_id"]["type"],
+            "string"
+        );
+        assert!(requests[3].1.contains("executed"));
+        assert_eq!(requests[4].0, requests[0].0);
+    }
+
+    #[tokio::test]
+    async fn default_and_disabled_requests_are_eager() {
+        let (mut agent, recorder) = setup(vec![]);
+        agent.prompt("default").await.unwrap();
+        agent.set_progressive_mcp(true);
+        agent.set_progressive_mcp(false);
+        agent.prompt("disabled").await.unwrap();
+        for (tools, _) in recorder.requests.lock().iter() {
+            assert_eq!(*tools, agent.tools.definitions());
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_scope_hides_and_rejects_discovery() {
+        let (mut agent, recorder) = setup(vec![(NAME, json!({"load":[TARGET]}))]);
+        agent.set_progressive_mcp(true);
+        agent.set_scope(Scope::Plan);
+        agent.prompt("plan").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(names(&requests[0].0), ["read", "write"]);
+        assert!(requests[1].1.contains("not in scope"));
+    }
+
+    #[tokio::test]
+    async fn hooks_gate_loading_and_policy_gates_execution() {
+        let (mut agent, recorder) = setup(vec![
+            (NAME, json!({"load":[TARGET, "read"]})),
+            (NAME, json!({"load":[TARGET, "mcp__docs__item000"]})),
+            (NAME, json!({"load":[TARGET]})),
+            (TARGET, json!({})),
+        ]);
+        agent.set_progressive_mcp(true);
+        let mut policy = Policy::full_access();
+        policy.denylist.push(TARGET.into());
+        agent.set_policy(policy);
+        let hooks = HookRegistry::new();
+        hooks.add(|event| match event {
+            HookEvent::BeforeTool { tool } if tool.id == "call_1" => HookDecision::Deny {
+                reason: "hook veto".into(),
+            },
+            _ => HookDecision::Allow,
+        });
+        agent.set_hooks(hooks);
+        agent.prompt("check").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(requests[0].0, requests[1].0);
+        assert_eq!(requests[0].0, requests[2].0);
+        assert!(requests[2].1.contains("hook veto"));
+        assert_eq!(names(&requests[3].0), [NAME, TARGET, "read", "write"]);
+        assert!(requests[4].1.contains("denied by policy"));
+    }
+}
