@@ -728,8 +728,8 @@ fn parse_sse_events(
         Some("tool_calls") if provider_id == "openai" => Ok(StreamEvent::Done),
         _ => return events,
     };
-    // Only OpenAI requests stream_options.include_usage.
-    if provider_id == "openai" && usage.is_none() {
+    // Compatible providers can also send a usage trailer after truncation.
+    if usage.is_none() && (provider_id == "openai" || terminal.is_err()) {
         state.pending_terminal = Some(terminal);
     } else {
         events.push(terminal);
@@ -1033,20 +1033,20 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
-    async fn openai_incomplete_response_delivers_usage_once_before_error() {
+    async fn incomplete_response_delivers_usage_once_before_error() {
         use eventsource_stream::Eventsource;
         use futures::StreamExt;
 
         let usage = serde_json::json!({"prompt_tokens":321,"completion_tokens":17});
         for reason in ["length", "content_filter"] {
-            for inline in [false, true] {
+            for (provider, inline) in [("openai", false), ("openai", true), ("openrouter", false)] {
                 let end = serde_json::json!({
                     "choices":[{"finish_reason":reason}], "usage":inline.then_some(&usage)
                 });
                 let trailer = serde_json::json!({"choices":[],"usage":usage});
                 let body = format!("data: {end}\n\ndata: {trailer}\n\ndata: [DONE]\n\n");
                 let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
-                let mut events = provider_events(sse, "openai".into());
+                let mut events = provider_events(sse, provider.into());
                 let Some(Ok(StreamEvent::Usage(tokens))) = events.next().await else {
                     panic!("missing usage before {reason} error (inline={inline})");
                 };
