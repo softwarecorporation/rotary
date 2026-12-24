@@ -68,24 +68,27 @@ impl ReadTracker {
     ) {
         let digest = digest_bytes(content.as_bytes());
         let mut files = self.0.lock();
-        let file = files.entry(path.to_owned()).or_default();
-        if file.digest != digest {
-            if !file.digest.is_empty() {
-                output.push_str(
-                    "\nWarning: file changed since the previous read; earlier contents are stale.",
-                );
-            }
-            *file = Observation {
-                digest,
-                len: content.len() as u64,
-                line_count: content.lines().count(),
-                ..Observation::default()
-            };
+        if files.get(path).is_some_and(|file| file.digest != digest) {
+            files.remove(path);
+            output.push_str(
+                "\nWarning: file changed since the previous read; earlier contents are stale.",
+            );
         }
-        // A preview does not put the entire requested range in context.
-        if output.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES {
+        // Dispatch redacts before spilling. Even an inline replacement hides
+        // file contents, and an expanded replacement can push later lines out.
+        if output.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES
+            || !crate::secrets::Redactor::new()
+                .find_secrets(output)
+                .is_empty()
+        {
             return;
         }
+        let file = files.entry(path.to_owned()).or_insert_with(|| Observation {
+            digest,
+            len: content.len() as u64,
+            line_count: content.lines().count(),
+            ..Observation::default()
+        });
         // Consume the key on elision so a third request always restores the body.
         if !force && file.ranges.remove(&range) {
             let header_len = match range {
@@ -102,11 +105,16 @@ impl ReadTracker {
 
     pub(crate) fn check_overwrite(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let files = self.0.lock();
-        let Some(file) = files.get(path).filter(|f| f.seen_lines.len() == f.line_count) else {
+        let Some(file) = files
+            .get(path)
+            .filter(|f| f.seen_lines.len() == f.line_count)
+        else {
             return Err(std::io::Error::other("Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit."));
         };
         if digest_bytes(bytes) != file.digest {
-            return Err(std::io::Error::other("Stale read: file changed. Read the full file again before overwriting it."));
+            return Err(std::io::Error::other(
+                "Stale read: file changed. Read the full file again before overwriting it.",
+            ));
         }
         Ok(())
     }
@@ -224,6 +232,33 @@ mod tests {
             .execute_single_tool(&call, &Arc::new(agent.tool_context()))
             .await
             .1
+    }
+
+    #[tokio::test]
+    async fn redaction_spill_neither_authorizes_overwrite_nor_suppresses_retry() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let body = "pwd=x\n".repeat(300) + "LAST-LINE\n";
+        std::fs::write(dir.path().join("a"), &body).unwrap();
+        for _ in 0..2 {
+            let result = run(&agent, "read", READ).await;
+            assert!(result.spill.is_some());
+            assert!(!result.content.contains("LAST-LINE"));
+            assert!(run(&agent, "write", WRITE).await.is_error);
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("a")).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn selected_pipeline_read_with_redacted_body_does_not_authorize_overwrite() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        std::fs::write(dir.path().join("a"), "pwd=x\nLAST-LINE\n").unwrap();
+        let plan = r#"{"steps":[{"id":"file","tool":"read","arguments":{"path":"a"}}],"output":{"select":[{"step":"file"}]}}"#;
+        let result = run(&agent, "tool_pipeline", plan).await;
+        assert!(result.content.contains("LAST-LINE"));
+        assert!(!result.content.contains("pwd=x"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
     }
 
     #[tokio::test]
