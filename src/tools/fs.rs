@@ -116,6 +116,7 @@ pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         }
         match tokio::fs::write(&full, &content).await {
             Ok(_) => {
+                ctx.capture_edit(&full, &content);
                 debug!("wrote {} bytes to {}", content.len(), full.display());
                 ToolResult::ok(
                     "write",
@@ -174,7 +175,10 @@ pub(crate) fn exec_edit(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         }
         let new_content = content.replacen(&old_string, &new_string, 1);
         match tokio::fs::write(&full, &new_content).await {
-            Ok(_) => ToolResult::ok("edit", format!("edited {path}")),
+            Ok(_) => {
+                ctx.capture_edit(&full, &new_content);
+                ToolResult::ok("edit", format!("edited {path}"))
+            }
             Err(e) => ToolResult::err("edit", format!("write failed: {e}")),
         }
     })
@@ -236,6 +240,7 @@ pub(crate) fn exec_hashline_edit(ctx: Arc<ToolContext>, args: String) -> ToolFut
                 }
                 match tokio::fs::write(&full, &next).await {
                     Ok(_) => {
+                        ctx.capture_edit(&full, &next);
                         ctx.hashline_sight.write().forget(&path);
                         let display = full
                             .strip_prefix(&ctx.workspace_root)
@@ -586,6 +591,7 @@ async fn run_bash_with_retry(
             ));
         }
         let result = format_output(stdout_buf, stderr_buf, exit_code);
+        ctx.capture_verification(&command, &working_dir, exit_code, &result);
         return Ok(result);
     }
     Err(format!(

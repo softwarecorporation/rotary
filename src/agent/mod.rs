@@ -5,6 +5,7 @@
 //! grok-build (moka cache, dashmap registry, parking_lot), and pi_agent_rust
 //! (stable event ordering, bounded tool recursion).
 
+mod feedback;
 mod pipeline;
 mod tool_types;
 mod turn;
@@ -636,6 +637,7 @@ pub struct Agent {
     subagent_manager_attached: bool,
     subscribers: Vec<Subscriber>,
     pub messages: Arc<RwLock<Vec<Message>>>,
+    feedback: Option<parking_lot::Mutex<feedback::State>>,
     tool_cache: Cache<String, ToolResult>,
     pub budget: Option<AgentBudget>,
     pub pricing_registry: PricingRegistry,
@@ -730,6 +732,7 @@ impl Agent {
             subagent_manager_attached: false,
             subscribers: Vec::new(),
             messages: Arc::new(RwLock::new(Vec::new())),
+            feedback: None,
             tool_cache: Cache::builder()
                 .max_capacity(10_000)
                 .time_to_live(std::time::Duration::from_secs(3600))
@@ -1072,6 +1075,9 @@ impl Agent {
 
     pub fn set_workspace_root(&mut self, path: impl Into<std::path::PathBuf>) {
         let new_root = path.into();
+        if new_root != self.workspace_root {
+            self.invalidate_verification("workspace changed");
+        }
         let mut sandbox_config = self.sandbox.as_ref().map(|sb| sb.config());
         if let Some(config) = sandbox_config.as_mut() {
             config.workspace_root = new_root.clone();
@@ -1441,6 +1447,7 @@ impl Agent {
     /// overlay never enters the session.
     fn request_messages_with_todo_state(&self) -> Vec<Message> {
         let mut messages = self.request_messages();
+        self.append_verification_state(&mut messages);
         if self.todo_config.is_none() {
             return messages;
         }
@@ -1572,6 +1579,9 @@ impl Agent {
     pub fn clear_messages(&self) {
         self.messages.write().clear();
         self.session.write().clear();
+        if let Some(state) = &self.feedback {
+            *state.lock() = feedback::State::default();
+        }
     }
 
     /// Shared handle to the live message projection.
@@ -2373,6 +2383,7 @@ impl Agent {
             })
             .collect();
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
+        let mut edits = feedback::Edits::default();
         let mut cancelled = false;
 
         for batch in batches {
@@ -2381,6 +2392,7 @@ impl Agent {
             struct BatchTask {
                 idx: usize,
                 call: ToolCall,
+                capture: Option<feedback::CaptureSlot>,
                 handle: tokio::task::JoinHandle<()>,
                 rx: tokio::sync::mpsc::Receiver<(ToolCall, ToolResult)>,
             }
@@ -2431,7 +2443,12 @@ impl Agent {
                     results[idx] = Some(result);
                     continue;
                 }
-                let ctx = Arc::clone(ctx);
+                let mut ctx = Arc::clone(ctx);
+                let capture = self.feedback.as_ref().filter(|_| !hedgeable[idx]).map(|_| {
+                    let slot = feedback::CaptureSlot::default();
+                    Arc::make_mut(&mut ctx).feedback = Some(slot.clone());
+                    slot
+                });
                 #[cfg(feature = "script")]
                 let (ctx, script_dispatch) = if normalize_tool_name(&call.name) == "script" {
                     let lease = self.exec.reserve_script_for(Some(&self.script_run_id));
@@ -2475,6 +2492,7 @@ impl Agent {
                 tasks.push(BatchTask {
                     idx,
                     call,
+                    capture,
                     handle,
                     rx,
                 });
@@ -2523,7 +2541,16 @@ impl Agent {
                                 ),
                             ));
                         }
-                        self.emit(Event::ToolExecutionEnd(result.clone()));
+                        let capture = task.capture.and_then(|slot| slot.lock().take());
+                        if !self.apply_feedback(
+                            capture,
+                            &mut edits,
+                            task.idx,
+                            &mut result,
+                            &results,
+                        ) {
+                            self.emit(Event::ToolExecutionEnd(result.clone()));
+                        }
                         results[task.idx] = Some(result);
                     }
                     Some(Err(reason)) => {
@@ -2549,6 +2576,8 @@ impl Agent {
                 break;
             }
         }
+
+        edits.finish(self, &mut results).await;
 
         // A hedged call may have finished while later batches ran: swap its
         // placeholder back out for the real result before anything is
@@ -2838,6 +2867,7 @@ impl Agent {
             format!("[context compacted] {}", proj.summary)
         };
         let summary = compacted_history_note(summary, artifact_reference.as_deref());
+        self.invalidate_verification("compaction");
         self.session
             .write()
             .record_projection(crate::session::SessionProjection {
@@ -3158,6 +3188,7 @@ impl Agent {
             ),
             artifact_reference.as_deref(),
         );
+        self.invalidate_verification("compaction");
         self.session
             .write()
             .record_projection(crate::session::SessionProjection {
@@ -3423,6 +3454,35 @@ mod tests {
                 ])))
             }
         }
+    }
+
+    #[cfg(all(feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn feedback_reaches_next_provider_turn_as_tool_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_feedback_enabled(true);
+        agent.set_policy(Policy::full_access());
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        agent.set_provider(Arc::new(AsyncTurnProvider {
+            call: ToolCall {
+                id: "write-json".into(),
+                name: "write".into(),
+                arguments: serde_json::json!({"path":"data.json", "content":"["}).to_string(),
+            },
+            rounds: Arc::new(AtomicUsize::new(0)),
+            seen: seen.clone(),
+        }));
+        agent.prompt("write json").await.unwrap();
+        let messages = agent.request_messages();
+        let result = messages.iter().find(|m| m.role == Role::Tool).unwrap();
+        assert_eq!(result.tool_call_id.as_deref(), Some("write-json"));
+        assert!(result.content.contains("\"status\":\"error\""));
+        assert!(seen.lock()[1].contains(&result.content));
     }
 
     #[cfg(feature = "providers")]

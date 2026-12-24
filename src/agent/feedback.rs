@@ -1,0 +1,535 @@
+//! Observe completed builtins, never run a checker or re-open a model-supplied path.
+use super::{Agent, Event, Message, Role, ToolContext, ToolResult};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_FILES: usize = 4;
+const MAX_BYTES: usize = 128 * 1024;
+const MARKER: &str = "\n[verification] ";
+
+pub(crate) type CaptureSlot = Arc<Mutex<Option<Capture>>>;
+pub(crate) enum Capture {
+    Edit(PathBuf, Option<String>),
+    #[cfg(feature = "builtin-tools")]
+    Verification(Summary, [u8; 32]),
+    #[cfg(feature = "builtin-tools")]
+    UnverifiedProcess,
+}
+
+impl ToolContext {
+    pub(crate) fn capture_edit(&self, path: &Path, text: &str) {
+        if let Some(slot) = &self.feedback {
+            let source = (text.len() <= MAX_BYTES && supported(path)).then(|| text.to_owned());
+            *slot.lock() = Some(Capture::Edit(path.to_owned(), source));
+        }
+    }
+
+    #[cfg(feature = "builtin-tools")]
+    pub(crate) fn capture_verification(&self, command: &str, cwd: &Path, exit: i32, output: &str) {
+        use sha2::{Digest, Sha256};
+        let Some(slot) = &self.feedback else { return };
+        let Some(kind) = classify(command) else {
+            // Unknown process effects cannot establish that an earlier result is still current.
+            *slot.lock() = Some(Capture::UnverifiedProcess);
+            return;
+        };
+        let key = Sha256::new()
+            .chain_update(cwd.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(command)
+            .finalize();
+        *slot.lock() = Some(Capture::Verification(
+            Summary::parse(kind, exit, output),
+            key.into(),
+        ));
+    }
+}
+
+fn supported(path: &Path) -> bool {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("json") => true,
+        Some("rs") => cfg!(feature = "builtin-tools"),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Edits {
+    pending: Vec<(usize, PathBuf, Option<String>)>,
+}
+
+impl Edits {
+    pub(super) async fn finish(self, agent: &Agent, results: &mut [Option<ToolResult>]) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let indices: Vec<_> = self.pending.iter().map(|e| e.0).collect();
+        let budget = Duration::from_millis(200);
+        let deadline = Instant::now() + budget;
+        let work = tokio::task::spawn_blocking(move || {
+            self.pending
+                .into_iter()
+                .take_while(|_| Instant::now() < deadline)
+                .map(|(_, path, source)| match source {
+                    None => json!({"status":"skipped", "reason":"size limit"}),
+                    Some(text) => diagnose(&path, &text),
+                })
+                .collect::<Vec<_>>()
+        });
+        let notes = tokio::time::timeout(budget, work)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let skipped = json!({"status":"skipped", "reason":"parser unavailable or time limit"});
+        for (n, index) in indices.into_iter().enumerate() {
+            if let Some(result) = &mut results[index] {
+                let note = notes.get(n).unwrap_or(&skipped);
+                result.content.push_str(&format!("\n[syntax] {note}"));
+                agent.emit(Event::ToolExecutionEnd(result.clone()));
+            }
+        }
+    }
+}
+
+fn diagnose(path: &Path, text: &str) -> serde_json::Value {
+    if path.extension().is_some_and(|s| s == "json") {
+        return match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(_) => json!({"language":"json", "status":"ok"}),
+            Err(e) => {
+                json!({"language":"json", "status":"error", "line":e.line(), "column":e.column(), "message":e.to_string()})
+            }
+        };
+    }
+    #[cfg(feature = "builtin-tools")]
+    if let Some(note) = rust_diagnostic(text) {
+        return note;
+    }
+    json!({"status":"skipped", "reason":"parser unavailable or time limit"})
+}
+
+#[cfg(feature = "builtin-tools")]
+fn rust_diagnostic(text: &str) -> Option<serde_json::Value> {
+    use std::ops::ControlFlow;
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let mut budget = |_: &tree_sitter::ParseState| {
+        if Instant::now() >= deadline {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let tree = parser.parse_with_options(
+        &mut |offset, _| &text.as_bytes()[offset..],
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut budget)),
+    )?;
+    let mut node = tree.root_node();
+    if !node.has_error() {
+        return Some(json!({"language":"rust", "status":"ok"}));
+    }
+    while !node.is_missing() && !node.is_error() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut cursor = node.walk();
+        let child = node.children(&mut cursor).find(|n| n.has_error())?;
+        node = child;
+    }
+    let pos = node.start_position();
+    let message = if node.is_missing() {
+        format!("missing {}", node.kind())
+    } else {
+        "syntax error".to_owned()
+    };
+    Some(
+        json!({"language":"rust", "status":"error", "line":pos.row+1, "column":pos.column+1, "message":message}),
+    )
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Build,
+    Test,
+}
+
+#[cfg(feature = "builtin-tools")]
+fn classify(command: &str) -> Option<Kind> {
+    // Do not mistake the exit status of a pipeline or a trailing command for a test result.
+    if command.contains([';', '|', '&', '\n', '`', '$', '(', ')'])
+        || command
+            .split_whitespace()
+            .any(|word| matches!(word, "--help" | "--version" | "-h" | "-V"))
+    {
+        return None;
+    }
+    let mut words = command.split_whitespace().skip_while(|s| s.contains('='));
+    match (words.next()?, words.next(), words.next()) {
+        ("cargo" | "go" | "make", Some("build" | "check" | "clippy"), _)
+        | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("build" | "typecheck")) => {
+            Some(Kind::Build)
+        }
+        ("cargo" | "go" | "make" | "npm" | "pnpm" | "yarn" | "bun", Some("test"), _)
+        | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("test"))
+        | ("pytest" | "jest" | "vitest", _, _)
+        | ("python" | "python3", Some("-m"), Some("pytest")) => Some(Kind::Test),
+        _ => None,
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Counts {
+    errors: i64,
+    warnings: i64,
+    passed: i64,
+    failed: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Summary {
+    kind: Kind,
+    exit_code: i32,
+    success: bool,
+    partial: bool,
+    counts: Counts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<Counts>,
+}
+
+impl Summary {
+    #[cfg(feature = "builtin-tools")]
+    fn parse(kind: Kind, exit_code: i32, output: &str) -> Self {
+        let partial = output.len() > MAX_BYTES;
+        let mut counts = Counts::default();
+        let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
+        for line in String::from_utf8_lossy(tail).lines().map(str::trim) {
+            if (line.starts_with("error[") || line.starts_with("error:"))
+                && !line.starts_with("error: could not compile")
+            {
+                counts.errors += 1;
+            }
+            if line.starts_with("warning:") && !line.contains(" generated ") {
+                counts.warnings += 1;
+            }
+            if line.starts_with("test result:")
+                || line.contains(" passed")
+                || line.contains(" failed")
+            {
+                let mut last = 0;
+                for word in line.split_whitespace() {
+                    match word.trim_end_matches([';', ',']) {
+                        "passed" => counts.passed = counts.passed.saturating_add(last),
+                        "failed" => counts.failed = counts.failed.saturating_add(last),
+                        _ => (),
+                    }
+                    last = word.parse::<u32>().unwrap_or_default() as i64;
+                }
+            }
+        }
+        Self {
+            kind,
+            exit_code,
+            success: exit_code == 0,
+            partial,
+            counts,
+            delta: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    latest: Option<Summary>,
+    #[cfg(feature = "builtin-tools")]
+    key: Option<[u8; 32]>,
+    stale: Option<&'static str>,
+}
+
+impl Agent {
+    /// Opt into post-edit syntax checks and summaries of explicit bash checks.
+    /// Disabled by default. No additional commands or filesystem reads are issued.
+    pub fn set_feedback_enabled(&mut self, enabled: bool) {
+        if enabled != self.feedback.is_some() {
+            self.feedback = enabled.then(Mutex::default);
+        }
+    }
+
+    pub(super) fn invalidate_verification(&self, reason: &'static str) {
+        if let Some(state) = &self.feedback {
+            state.lock().stale = Some(reason);
+        }
+    }
+
+    pub(super) fn append_verification_state(&self, messages: &mut Vec<Message>) {
+        let Some(state) = &self.feedback else { return };
+        let mut state = state.lock();
+        if state.latest.is_none() {
+            // Durable entries survive projection. Never trust restored output as current evidence.
+            state.latest = self
+                .session
+                .read()
+                .entries
+                .iter()
+                .rev()
+                .take(256)
+                .filter(|e| e.role == Role::Tool)
+                .find_map(|e| {
+                    let tail = &e.content.as_bytes()[e.content.len().saturating_sub(1100)..];
+                    let tail = String::from_utf8_lossy(tail);
+                    let (_, data) = tail.rsplit_once(MARKER)?;
+                    (data.len() < 1024)
+                        .then(|| serde_json::from_str(data).ok())
+                        .flatten()
+                });
+            state.stale = Some("resume");
+        }
+        if let Some(summary) = &state.latest {
+            let freshness = if state.stale.is_some() {
+                "stale"
+            } else {
+                "fresh"
+            };
+            let overlay =
+                json!({"freshness":freshness,"reason":state.stale,"last_verification":summary});
+            messages.push(Message::user(format!("[verification state] {overlay}")));
+        }
+    }
+
+    /// Return true when the edit's end event is deferred until batch completion.
+    pub(super) fn apply_feedback(
+        &self,
+        capture: Option<Capture>,
+        edits: &mut Edits,
+        index: usize,
+        result: &mut ToolResult,
+        results: &[Option<ToolResult>],
+    ) -> bool {
+        if result.is_error {
+            return false;
+        }
+        match capture {
+            Some(Capture::Edit(path, source)) => {
+                self.invalidate_verification("edit");
+                if !supported(&path) {
+                    return false;
+                }
+                let replaced = edits
+                    .pending
+                    .iter()
+                    .position(|e| e.1 == path)
+                    .or_else(|| (edits.pending.len() == MAX_FILES).then_some(0));
+                if let Some(i) = replaced {
+                    let (prior, _, _) = edits.pending.remove(i);
+                    if let Some(previous) = &results[prior] {
+                        self.emit(Event::ToolExecutionEnd(previous.clone()));
+                    }
+                }
+                edits.pending.push((index, path, source));
+                return true;
+            }
+            #[cfg(feature = "builtin-tools")]
+            Some(Capture::UnverifiedProcess) => self.invalidate_verification("process"),
+            #[cfg(feature = "builtin-tools")]
+            Some(Capture::Verification(mut summary, key)) => {
+                let Some(state) = &self.feedback else {
+                    return false;
+                };
+                let mut state = state.lock();
+                if let Some(old) = state
+                    .latest
+                    .as_ref()
+                    .filter(|s| state.key == Some(key) && !s.partial && !summary.partial)
+                {
+                    let (a, b) = (&old.counts, &summary.counts);
+                    summary.delta = Some(Counts {
+                        errors: b.errors - a.errors,
+                        warnings: b.warnings - a.warnings,
+                        passed: b.passed - a.passed,
+                        failed: b.failed - a.failed,
+                    });
+                }
+                result
+                    .content
+                    .push_str(&format!("{MARKER}{}", json!(summary)));
+                *state = State {
+                    latest: Some(summary),
+                    key: Some(key),
+                    stale: None,
+                };
+            }
+            None => (),
+        }
+        false
+    }
+}
+
+#[cfg(all(test, feature = "builtin-tools"))]
+mod tests {
+    use super::*;
+    use crate::agent::{ToolCall, ToolRegistry};
+
+    fn agent(root: &Path) -> Agent {
+        let mut agent = Agent::new();
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        agent.set_policy(crate::permissions::Policy::full_access());
+        agent.set_workspace_root(root);
+        agent
+    }
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_last_successful_edit_is_diagnosed_and_emitted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = agent(root.path());
+        std::fs::write(root.path().join("large.rs"), " ".repeat(MAX_BYTES) + "x").unwrap();
+        let calls = [
+            call("1", "write", json!({"path":"a.json","content":"{"})),
+            call(
+                "2",
+                "edit",
+                json!({"path":"./a.json","old_string":"{","new_string":"{}"}),
+            ),
+            call(
+                "3",
+                "write",
+                json!({"path":"a.rs","content":"fn broken() { let x = ; }"}),
+            ),
+            call(
+                "4",
+                "edit",
+                json!({"path":"a.rs","old_string":"absent","new_string":""}),
+            ),
+            call("5", "write", json!({"path":"b.json","content":"[\n}"})),
+            call(
+                "6",
+                "edit",
+                json!({"path":"large.rs","old_string":"x","new_string":"y"}),
+            ),
+        ];
+        let ctx = Arc::new(agent.tool_context());
+        let off = agent.execute_tools_sync(&calls[..1], &ctx).await;
+        assert!(!off[0].content.contains("[syntax]"));
+        agent.set_feedback_enabled(true);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        agent.subscribe(move |event| {
+            if let Event::ToolExecutionEnd(result) = event {
+                seen.lock().push(result.content.clone())
+            }
+        });
+        let results = agent.execute_tools_sync(&calls, &ctx).await;
+        assert!(!results[0].content.contains("[syntax]"));
+        assert!(
+            results[1].content.contains("\"status\":\"ok\""),
+            "{results:?}"
+        );
+        assert!(results[2].content.contains("\"status\":\"error\""));
+        assert!(!results[2].is_error);
+        assert!(results[3].is_error && !results[3].content.contains("[syntax]"));
+        assert!(results[4].content.contains("\"line\":2"));
+        assert!(results[5].content.contains("size limit"));
+        assert_eq!(events.lock().len(), calls.len());
+        for result in results {
+            assert!(events.lock().contains(&result.content));
+        }
+    }
+
+    #[test]
+    fn parser_is_bounded_and_does_not_treat_pipelines_as_checks() {
+        assert!(classify("cargo test | tail").is_none());
+        assert!(classify("echo cargo test").is_none());
+        let text = format!(
+            "{}\nwarning: unused\nerror[E0425]: name\nerror: could not compile crate",
+            "€".repeat(MAX_BYTES)
+        );
+        let summary = Summary::parse(classify("cargo check").unwrap(), 101, &text);
+        assert!(summary.partial);
+        assert_eq!(summary.counts.errors, 1);
+        assert_eq!(summary.counts.warnings, 1);
+        assert_eq!(
+            diagnose(Path::new("valid.rs"), "fn main() { let _ = r#\"{\"#; }")["status"],
+            "ok"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_feedback_survives_spill_and_becomes_stale_on_edit_compaction_and_resume() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = agent(root.path());
+        runner.set_feedback_enabled(true);
+        let ctx = Arc::new(runner.tool_context());
+        let fixture = root.path().join("cargo");
+        std::fs::write(&fixture, "#!/bin/sh\nprintf '%10000s\\n' x\necho 'test result: FAILED. 2 passed; 1 failed;'\nexit 101\n").unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let check = [call("test", "bash", json!({"command":"PATH=. cargo test"}))];
+        let failed = runner.execute_tools_sync(&check, &ctx).await;
+        assert!(failed[0].spill.is_some(), "{failed:?}");
+        let summary = |r: &ToolResult| {
+            serde_json::from_str::<serde_json::Value>(r.content.rsplit_once(MARKER).unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(summary(&failed[0])["exit_code"], 101);
+        let overlay = |a: &Agent| {
+            a.request_messages_with_todo_state()
+                .last()
+                .unwrap()
+                .content
+                .clone()
+        };
+        assert!(overlay(&runner).contains("\"fresh\""));
+        runner
+            .execute_tools_sync(
+                &[call(
+                    "w",
+                    "write",
+                    json!({"path":"notes.txt","content":"edited"}),
+                )],
+                &ctx,
+            )
+            .await;
+        assert!(overlay(&runner).contains("\"edit\""));
+        std::fs::write(
+            &fixture,
+            "#!/bin/sh\necho 'test result: ok. 3 passed; 0 failed;'\n",
+        )
+        .unwrap();
+        let passed = runner.execute_tools_sync(&check, &ctx).await;
+        assert_eq!(summary(&passed[0])["delta"]["failed"], -1);
+        assert_eq!(summary(&passed[0])["delta"]["passed"], 1);
+        runner.append_message(Message::tool("test", &passed[0].content));
+        runner.auto_compact_after = 50;
+        for _ in 0..20 {
+            runner.append_message(Message::user("old".repeat(100)));
+        }
+        runner.compact("test");
+        assert!(overlay(&runner).contains("\"compaction\""));
+        let saved = runner.session.read().save_jsonl(root.path()).unwrap();
+        let mut resumed = agent(root.path());
+        *resumed.session.write() = crate::session::Session::load_jsonl(&saved).unwrap();
+        resumed.set_feedback_enabled(true);
+        assert!(overlay(&resumed).contains("\"resume\""));
+        assert!(overlay(&resumed).contains("\"stale\""));
+        resumed.clear_messages();
+        assert!(resumed.request_messages_with_todo_state().is_empty());
+    }
+}

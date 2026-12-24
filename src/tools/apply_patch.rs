@@ -104,8 +104,9 @@ pub(crate) fn exec_apply_patch(ctx: Arc<ToolContext>, args: String) -> ToolFutur
             Err(e) => return ToolResult::err("apply_patch", e.to_string()),
         };
         match apply_unified_diff(&source, diff) {
-            Ok(next) => match std::fs::write(&full, next) {
+            Ok(next) => match std::fs::write(&full, &next) {
                 Ok(()) => {
+                    ctx.capture_edit(&full, &next);
                     if let Some(buf) = &ctx.patch_hunks {
                         for hunk in hunk_bodies(diff) {
                             buf.lock().push(crate::agent::PatchHunkNotice {
