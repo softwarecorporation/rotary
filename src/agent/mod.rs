@@ -3673,6 +3673,26 @@ fn workspace_hash(root: &std::path::Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+impl Default for Agent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("provider error: {0}")]
+    Provider(String),
+    #[error("tool error: {0}")]
+    Tool(String),
+    #[error("no provider configured")]
+    NoProvider,
+    #[error("agent cancelled")]
+    Cancelled,
+    #[error("budget exceeded: {0}")]
+    BudgetExceeded(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6898,24 +6918,4 @@ mod tests {
             "next provider request missed the gate failure: {calls:?}"
         );
     }
-}
-
-impl Default for Agent {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum AgentError {
-    #[error("provider error: {0}")]
-    Provider(String),
-    #[error("tool error: {0}")]
-    Tool(String),
-    #[error("no provider configured")]
-    NoProvider,
-    #[error("agent cancelled")]
-    Cancelled,
-    #[error("budget exceeded: {0}")]
-    BudgetExceeded(String),
 }
