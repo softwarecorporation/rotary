@@ -175,7 +175,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "hashline_edit",
-            "Apply a hashline PUT/CUT/MV/REM script. Requires a prior hashline read of the same path+tag; elided or unseen lines and no-ops fail closed. Sequential ops are checked against the current buffer.",
+            "Edit lines using the latest hashline read's path and tag. Use `PUT 2: replacement` for one line, `PUT 2-4: replacement` for a range, or `CUT 2-4` to delete. Sequential operations use the current buffer. Reread after edits. Unseen lines and no-ops are rejected.",
             r#"{"type":"object","properties":{"path":{"type":"string"},"tag":{"type":"string"},"script":{"type":"string"},"family":{"type":"string"}},"required":["path","tag","script"]}"#,
             fs::exec_hashline_edit,
             ToolEffect::Write,

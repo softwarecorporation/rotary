@@ -1555,7 +1555,7 @@ impl Agent {
         let state = self.todo_state.read();
         let state = serde_json::to_string(&*state).unwrap_or_default();
         let overlay = format!(
-            "<engine_todo_state>\nCurrent engine-owned todo state. Treat this as authoritative and use the todo tool to update it.\n{state}\n</engine_todo_state>"
+            "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
         );
         messages.push(Message::user(overlay));
         messages
@@ -4269,6 +4269,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_dispatches_tagged_edits_without_string_replacement_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let registry = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&registry);
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let ctx = Arc::new(agent.tool_context());
+        let read = ToolCall {
+            id: "r".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"notes.txt","hashline":true}"#.into(),
+        };
+        let (_, result) = agent.execute_single_tool(&read, &ctx).await;
+        let tag = result.content.split_once('#').unwrap().1.split_once(']').unwrap().0;
+        let edit = ToolCall {
+            id: "e".into(),
+            name: "hashline_edit".into(),
+            arguments: serde_json::json!({"path":"notes.txt", "tag":tag, "script":"PUT 2: gamma\n"}).to_string(),
+        };
+        let (_, result) = agent.execute_single_tool(&edit, &ctx).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
+        assert!(agent.execute_single_tool(&edit, &ctx).await.1.is_error);
+    }
+
+    #[tokio::test]
     async fn spill_is_retrievable_through_its_session_reference() {
         let dir = tempfile::tempdir().unwrap();
         let registry = ToolRegistry::new();
@@ -5325,7 +5355,10 @@ mod tests {
             requests[0]
         );
         assert!(
-            requests[0].last().is_some_and(|message| message.content.contains("<engine_todo_state>\nCurrent engine-owned todo state. Treat this as authoritative and use the todo tool to update it.\n{\"items\":[]}")),
+            requests[0].last().is_some_and(|message| {
+                message.content.starts_with("<engine_todo_state>")
+                    && message.content.contains("{\"items\":[]}")
+            }),
             "initial todo state missing from first request: {:?}",
             requests[0]
         );
