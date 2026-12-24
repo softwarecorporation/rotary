@@ -207,10 +207,7 @@ impl RavenArchive {
 
 /// Preserve complete read results (including edit anchors), call IDs and the last
 /// two tool batches. Only the request copy changes, never the session or archive.
-pub(crate) fn fold_old_outputs(messages: &mut [Message], threshold: usize) {
-    if estimate_messages(messages) < threshold.saturating_sub(threshold / 4) {
-        return;
-    }
+pub(crate) fn fold_old_outputs(messages: &mut [Message]) {
     let Some((end, _)) = messages
         .iter()
         .enumerate()
@@ -227,7 +224,10 @@ pub(crate) fn fold_old_outputs(messages: &mut [Message], threshold: usize) {
                 if result.content.len() < 2048
                     || !message.tool_calls.iter().any(|call| {
                         Some(&call.id) == result.tool_call_id.as_ref()
-                            && matches!(call.name.as_str(), "bash" | "grep" | "find" | "ls")
+                            && matches!(
+                                crate::agent::normalize_tool_name(&call.name),
+                                "bash" | "grep" | "find" | "ls"
+                            )
                     })
                 {
                     continue;

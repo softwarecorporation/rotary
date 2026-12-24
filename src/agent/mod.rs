@@ -1431,7 +1431,14 @@ impl Agent {
     fn projected_history(&self) -> Vec<Message> {
         let mut msgs = self.session.read().provider_messages();
         if self.fold_tool_results {
-            crate::compaction::fold_old_outputs(&mut msgs, self.auto_compact_threshold());
+            let threshold = self.auto_compact_threshold();
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            if estimate_messages(&msgs) + system >= threshold - threshold / 4 {
+                crate::compaction::fold_old_outputs(&mut msgs);
+            }
         }
         msgs
     }
@@ -4501,7 +4508,7 @@ mod tests {
         agent.append_message(Message::system("preserve"));
         let output = "語".repeat(4_000);
         for (id, name) in [
-            ("old", "grep"),
+            ("old", "code_intel"),
             ("file", "read"),
             ("recent", "bash"),
             ("new", "ls"),
@@ -4532,6 +4539,9 @@ mod tests {
         assert!(request[2].content.contains("omitted"));
         assert_eq!(request[3..], original[3..]);
         assert_eq!(agent.session.read().provider_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.set_system_prompt("a".repeat(10_500));
+        assert_eq!(agent.request_messages(), request);
         agent.auto_compact_after = 100_000;
         assert_eq!(agent.request_messages(), original);
     }
