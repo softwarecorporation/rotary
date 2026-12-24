@@ -205,6 +205,54 @@ impl RavenArchive {
     }
 }
 
+/// Preserve complete read results (including edit anchors), call IDs and the last
+/// two tool batches. Only the request copy changes, never the session or archive.
+pub(crate) fn fold_old_outputs(messages: &mut [Message], threshold: usize) {
+    if estimate_messages(messages) < threshold.saturating_sub(threshold / 4) {
+        return;
+    }
+    let Some((end, _)) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .nth(1)
+    else {
+        return;
+    };
+    let mut remaining = &mut messages[..end];
+    while let Some((message, tail)) = remaining.split_first_mut() {
+        if message.role == Role::Assistant {
+            for result in tail.iter_mut().take_while(|m| m.role == Role::Tool) {
+                if result.content.len() < 2048
+                    || !message.tool_calls.iter().any(|call| {
+                        Some(&call.id) == result.tool_call_id.as_ref()
+                            && matches!(call.name.as_str(), "bash" | "grep" | "find" | "ls")
+                    })
+                {
+                    continue;
+                }
+                let text = &result.content;
+                let mut start = 384;
+                let mut end = text.len() - 768;
+                while !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                result.content = format!(
+                    "{}\n[{} bytes omitted from old tool output]\n{}",
+                    &text[..start],
+                    end - start,
+                    &text[end..]
+                );
+            }
+        }
+        remaining = tail;
+    }
+}
+
 fn system_prefix_end(messages: &[Message]) -> usize {
     messages
         .iter()
