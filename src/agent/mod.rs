@@ -10,6 +10,7 @@ pub(crate) mod feedback;
 mod file_checkpoint;
 mod pipeline;
 mod progressive_mcp;
+pub(crate) mod reads;
 mod tool_types;
 mod turn;
 pub use tool_types::*;
