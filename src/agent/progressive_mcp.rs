@@ -47,8 +47,9 @@ impl Agent {
         let Some(discovery) = &self.progressive_mcp else {
             return self.tools.definitions();
         };
-        let allowed =
-            |name: &str| in_scope(self.scope_profile.as_ref(), &self.extra_allowed_tools, name);
+        // Hosts can own the dispatch hook and set only the public scope.
+        let profile = mode::profile(self.scope);
+        let allowed = |name: &str| in_scope(Some(&profile), &self.extra_allowed_tools, name);
         // Policy can rule out discovery, but only scope limits MCP metadata.
         if self.tools.contains(NAME)
             || discovery.vetoed.load(Ordering::Relaxed)
