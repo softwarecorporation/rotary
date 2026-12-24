@@ -635,6 +635,7 @@ async fn run_bash_with_retry(
             ));
         }
         let result = format_output(stdout_buf, stderr_buf, exit_code);
+        ctx.capture_verification(&command, &working_dir, exit_code, &result);
         return Ok(result);
     }
     Err(format!(
