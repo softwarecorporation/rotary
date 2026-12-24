@@ -1,0 +1,471 @@
+//! Per-context observations. Only inline lines of the same file revision
+//! contribute to overwrite coverage, independently of repeat suppression.
+use crate::snapshot::digest_bytes;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+// Scope each dispatch independently, including nested agents with tracking off.
+tokio::task_local! {
+    pub(super) static ACTIVE: Option<Arc<ReadTracker>>;
+}
+
+pub(crate) fn current() -> Option<Arc<ReadTracker>> {
+    ACTIVE.try_with(Clone::clone).ok().flatten()
+}
+
+#[derive(Default)]
+pub(crate) struct ReadTracker(Mutex<BTreeMap<PathBuf, Observation>>);
+
+pub(super) type PipelineReads = std::collections::HashMap<String, Arc<ReadTracker>>;
+
+#[derive(Default)]
+struct Observation {
+    digest: String,
+    len: u64,
+    line_count: usize,
+    seen_lines: HashSet<usize>,
+    ranges: HashSet<ReadRange>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) enum ReadRange {
+    Plain { start: usize, end: usize },
+    Tagged { offset: usize, limit: usize },
+}
+
+impl ReadTracker {
+    pub fn clear(&self) {
+        self.0.lock().clear();
+    }
+
+    pub fn forget(&self, path: &Path) {
+        self.0.lock().remove(path);
+    }
+
+    pub(super) fn publish(&self, staged: &Self) {
+        let mut files = self.0.lock();
+        for (path, read) in std::mem::take(&mut *staged.0.lock()) {
+            let file = files.entry(path).or_default();
+            if file.digest == read.digest {
+                file.seen_lines.extend(read.seen_lines);
+                file.ranges.extend(read.ranges);
+            } else {
+                *file = read;
+            }
+        }
+    }
+
+    pub fn observe(
+        &self,
+        path: &Path,
+        content: &str,
+        range: ReadRange,
+        visible: impl Iterator<Item = usize>,
+        force: bool,
+        output: &mut String,
+    ) {
+        let digest = digest_bytes(content.as_bytes());
+        let mut files = self.0.lock();
+        let file = files.entry(path.to_owned()).or_default();
+        if file.digest != digest {
+            if !file.digest.is_empty() {
+                output.push_str(
+                    "\nWarning: file changed since the previous read; earlier contents are stale.",
+                );
+            }
+            *file = Observation {
+                digest,
+                len: content.len() as u64,
+                line_count: content.lines().count(),
+                ..Observation::default()
+            };
+        }
+        // A preview does not put the entire requested range in context.
+        if output.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES {
+            return;
+        }
+        // Consume the key on elision so a third request always restores the body.
+        if !force && file.ranges.remove(&range) {
+            let header_len = match range {
+                ReadRange::Plain { .. } => 0,
+                ReadRange::Tagged { .. } => output.find('\n').map_or(0, |i| i + 1),
+            };
+            output.truncate(header_len);
+            output.push_str("Unchanged since previous read of this range. Repeat or use force=true to show content again.");
+            return;
+        }
+        file.ranges.insert(range);
+        file.seen_lines.extend(visible);
+    }
+
+    pub(crate) fn check_overwrite(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let files = self.0.lock();
+        let Some(file) = files.get(path).filter(|f| f.seen_lines.len() == f.line_count) else {
+            return Err(std::io::Error::other("Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit."));
+        };
+        if digest_bytes(bytes) != file.digest {
+            return Err(std::io::Error::other("Stale read: file changed. Read the full file again before overwriting it."));
+        }
+        Ok(())
+    }
+
+    /// Create exclusively or check and overwrite through the same handle so
+    /// a path replacement cannot turn a new-file write into a blind overwrite.
+    pub async fn write(&self, path: &Path, content: &str) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+        let expected = self
+            .0
+            .lock()
+            .get(path)
+            .filter(|f| f.seen_lines.len() == f.line_count)
+            .map(|f| f.len);
+        let mut file = match tokio::fs::File::create_new(path).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let Some(len) = expected else {
+                    return Err(Error::other(
+                        "Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit.",
+                    ));
+                };
+                let metadata = tokio::fs::symlink_metadata(path).await?;
+                if !metadata.is_file() || metadata.len() != len {
+                    return Err(Error::other(
+                        "Stale read: file changed. Read the full file again before overwriting it.",
+                    ));
+                }
+                let mut file = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .await?;
+                let mut bytes = Vec::new();
+                (&mut file).take(len + 1).read_to_end(&mut bytes).await?;
+                self.check_overwrite(path, &bytes)?;
+                file.rewind().await?;
+                file.set_len(0).await?;
+                file
+            }
+            Err(e) => return Err(e),
+        };
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await
+    }
+
+    /// Recheck before the next provider request, including after commands and
+    /// between prompts. Never hold the observations lock across filesystem I/O.
+    pub async fn stale_warning(&self) -> Option<String> {
+        let snapshot: Vec<_> = self
+            .0
+            .lock()
+            .iter()
+            .map(|(p, f)| (p.clone(), f.len, f.digest.clone()))
+            .collect();
+        if snapshot.is_empty() {
+            return None;
+        }
+        let stale = tokio::task::spawn_blocking(move || {
+            snapshot
+                .into_iter()
+                .filter(|(path, len, digest)| {
+                    !path.canonicalize().is_ok_and(|p| p == *path)
+                        || !path
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() == *len)
+                        || !std::fs::read(path).is_ok_and(|bytes| digest_bytes(&bytes) == *digest)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .ok()?;
+        let mut files = self.0.lock();
+        let mut paths = Vec::new();
+        for (path, _, digest) in stale {
+            if files.get(&path).is_some_and(|f| f.digest == digest) {
+                files.remove(&path);
+                paths.push(path);
+            }
+        }
+        (!paths.is_empty()).then(|| format!("Warning: previously read files changed or became unavailable. Their contents are stale; read again before editing: {paths:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::{Agent, ToolCall, ToolRegistry, ToolResult};
+    use crate::permissions::Policy;
+    use std::sync::Arc;
+
+    const READ: &str = r#"{"path":"a"}"#;
+    const WRITE: &str = r#"{"path":"a","content":"replacement"}"#;
+
+    fn fixture() -> (tempfile::TempDir, Agent) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "one\ntwo\nthree\n").unwrap();
+        let mut agent = Agent::new();
+        agent.set_policy(Policy::full_access());
+        agent.set_workspace_root(dir.path());
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        (dir, agent)
+    }
+
+    async fn run(agent: &Agent, name: &str, args: &str) -> ToolResult {
+        let call = ToolCall {
+            id: "call".into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        agent
+            .execute_single_tool(&call, &Arc::new(agent.tool_context()))
+            .await
+            .1
+    }
+
+    #[tokio::test]
+    async fn hidden_pipeline_reads_neither_authorize_writes_nor_suppress_reads() {
+        for select in [r#"{"step":"other"}"#, r#"{"step":"file","max_bytes":10}"#] {
+            let (dir, mut agent) = fixture();
+            agent.set_read_tracking_enabled(true);
+            let plan = format!(
+                r#"{{"steps":[
+                    {{"id":"file","tool":"read_file","arguments":{READ}}},
+                    {{"id":"other","tool":"read","arguments":{{"path":"missing"}}}}
+                ],"output":{{"select":[{select}]}}}}"#
+            );
+            let result = run(&agent, "tool_pipeline", &plan).await;
+            assert!(!result.is_error, "{}", result.content);
+            assert!(!result.content.contains("three"));
+            assert!(run(&agent, "write", WRITE).await.is_error, "{select}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("a")).unwrap(),
+                "one\ntwo\nthree\n"
+            );
+            assert!(run(&agent, "read", READ).await.content.contains("three"));
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_read_only_authorizes_writes_after_delivery() {
+        let (_dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let plan = format!(
+            r#"{{"steps":[
+                {{"id":"file","tool":"read","arguments":{READ}}},
+                {{"id":"overwrite","tool":"write","arguments":{WRITE}}}
+            ],"output":{{"select":[{{"step":"file"}},{{"step":"overwrite"}}]}}}}"#
+        );
+        let result = run(&agent, "tool_pipeline", &plan).await;
+        assert!(result.content.contains("three"), "{}", result.content);
+        assert!(
+            result.content.contains("Read the full file"),
+            "{}",
+            result.content
+        );
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+    }
+
+    #[tokio::test]
+    async fn spawned_agent_dispatch_tracks_reads_without_modifying_tool_context() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let ctx = Arc::new(crate::agent::ToolContext::new(dir.path()));
+        let call = |name: &str, args: &str| ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        let results = agent
+            .execute_tools_sync(
+                &[
+                    call("write", WRITE),
+                    call("read", READ),
+                    call("read", READ),
+                    call("write", WRITE),
+                ],
+                &ctx,
+                None,
+            )
+            .await;
+        assert!(results[0].is_error);
+        assert!(results[1..3].iter().any(|r| r.content.contains("one")));
+        assert!(results[1..3]
+            .iter()
+            .any(|r| r.content.contains("Unchanged")));
+        assert!(!results[3].is_error);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a")).unwrap(),
+            "replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeats_are_opt_in_range_specific_and_forceable() {
+        let (_dir, mut agent) = fixture();
+        for _ in 0..2 {
+            assert!(run(&agent, "read", READ).await.content.contains("one"));
+        }
+        agent.set_read_tracking_enabled(true);
+        let head = r#"{"path":"a","limit":1}"#;
+        assert!(run(&agent, "read", head).await.content.contains("one"));
+        assert!(run(&agent, "read", head)
+            .await
+            .content
+            .contains("force=true"));
+        assert!(run(&agent, "read", r#"{"path":"a","offset":1,"limit":1}"#)
+            .await
+            .content
+            .contains("two"));
+        assert!(run(&agent, "read", READ).await.content.contains("three"));
+        assert!(run(&agent, "read_file", READ)
+            .await
+            .content
+            .contains("force=true"));
+        assert!(run(&agent, "read", READ).await.content.contains("three"));
+        assert!(run(&agent, "read", r#"{"path":"a","force":true}"#)
+            .await
+            .content
+            .contains("three"));
+        agent.clear_messages();
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", READ).await.content.contains("one"));
+    }
+
+    #[tokio::test]
+    async fn tagged_repeats_refresh_sight_and_restore_the_body() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let head = r#"{"path":"a","hashline":true,"limit":1}"#;
+        let middle = r#"{"path":"a","hashline":true,"offset":1,"limit":1}"#;
+        assert!(run(&agent, "read", r#"{"path":"a","limit":1}"#)
+            .await
+            .content
+            .contains("one"));
+        let first = run(&agent, "read", head).await.content;
+        assert!(first.contains("1:one"));
+        assert!(run(&agent, "read", middle).await.content.contains("2:two"));
+        let repeat = run(&agent, "read", head).await.content;
+        assert_eq!(repeat.lines().next(), first.lines().next());
+        assert!(repeat.contains("Unchanged") && !repeat.contains("1:one"));
+        let tag = crate::hashline::tag_for("one\ntwo\nthree\n");
+        let visible = agent.hashline_sight.read().visible_for("a", &tag);
+        assert!(visible.allows(1) && !visible.allows(2));
+        assert_eq!(run(&agent, "read", head).await.content, first);
+        std::fs::write(dir.path().join("a"), "six\ntwo\nthree\n").unwrap();
+        let changed = run(&agent, "read", head).await.content;
+        assert!(changed.contains("1:six") && changed.contains("stale"));
+    }
+
+    #[tokio::test]
+    async fn large_file_requires_gap_free_inline_coverage_of_one_revision() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let path = dir.path().join("a");
+        let body = format!("{}\n", "x".repeat(1500)).repeat(6);
+        std::fs::write(&path, &body).unwrap();
+        let all = r#"{"path":"a","hashline":true}"#;
+        for _ in 0..2 {
+            assert!(run(&agent, "read", all).await.spill.is_some());
+        }
+        let edges = r#"{"path":"a","hashline":true,"limit":4}"#;
+        let gap = r#"{"path":"a","hashline":true,"offset":3,"limit":2}"#;
+        assert!(run(&agent, "read", edges)
+            .await
+            .content
+            .contains("elided 4-5"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        std::fs::write(&path, body.replacen('x', "y", 1)).unwrap();
+        assert!(run(&agent, "read", gap).await.content.contains("4:x"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", edges).await.content.contains("1:y"));
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[tokio::test]
+    async fn only_current_full_inline_read_allows_overwrite() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        assert!(
+            !run(&agent, "write", r#"{"path":"new","content":"hi"}"#)
+                .await
+                .is_error
+        );
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        for args in [
+            r#"{"path":"a","offset":2}"#,
+            r#"{"path":"a","hashline":true,"limit":1}"#,
+        ] {
+            assert!(!run(&agent, "read", args).await.is_error);
+            assert!(run(&agent, "write", WRITE).await.is_error);
+        }
+        for _ in 0..2 {
+            assert!(run(&agent, "read", r#"{"path":"a","hashline":true}"#)
+                .await
+                .content
+                .starts_with("[a#"));
+        }
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a")).unwrap(),
+            "replacement"
+        );
+        assert!(agent
+            .reads
+            .as_ref()
+            .unwrap()
+            .stale_warning()
+            .await
+            .is_none());
+        std::fs::write(dir.path().join("a"), "x".repeat(10000)).unwrap();
+        assert!(run(&agent, "read", READ).await.spill.is_some());
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        agent.set_read_tracking_enabled(false);
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+    }
+
+    #[cfg(feature = "builtin-tools")]
+    #[tokio::test]
+    async fn editor_and_command_changes_invalidate_reads() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        assert!(run(&agent, "read", READ).await.content.contains("one"));
+        std::fs::write(dir.path().join("a"), "six\ntwo\nthree\n").unwrap();
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        let changed = run(&agent, "read", READ).await;
+        assert!(changed.content.contains("six") && changed.content.contains("stale"));
+        let command = run(&agent, "bash", r#"{"command":"echo changed > a"}"#).await;
+        assert!(!command.is_error, "{}", command.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a"))
+                .unwrap()
+                .trim(),
+            "changed",
+            "{}",
+            command.content
+        );
+        let reads = agent.reads.as_ref().unwrap();
+        assert!(reads.stale_warning().await.unwrap().contains("/a"));
+        assert!(reads.stale_warning().await.is_none());
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", READ).await.content.contains("changed"));
+    }
+
+    #[tokio::test]
+    async fn compaction_forgets_full_reads() {
+        let (_dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        agent.auto_compact_after = 50;
+        for _ in 0..20 {
+            agent.record_message(crate::agent::Message::user("old".repeat(80)));
+        }
+        assert!(run(&agent, "read", READ).await.content.contains("one"));
+        agent.compact("test");
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", READ).await.content.contains("one"));
+    }
+}

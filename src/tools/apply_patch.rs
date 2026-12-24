@@ -104,21 +104,22 @@ pub(crate) fn exec_apply_patch(ctx: Arc<ToolContext>, args: String) -> ToolFutur
             Err(e) => return ToolResult::err("apply_patch", e.to_string()),
         };
         match apply_unified_diff(&source, diff) {
-            Ok(next) => match std::fs::write(&full, &next) {
-                Ok(()) => {
-                    ctx.capture_edit(&full, &next);
-                    if let Some(buf) = &ctx.patch_hunks {
-                        for hunk in hunk_bodies(diff) {
-                            buf.lock().push(crate::agent::PatchHunkNotice {
-                                path: path.to_string(),
-                                hunk,
-                            });
+            Ok(next) => {
+                match super::fs::write_file(&ctx, path, &full, Some(&source), &next).await {
+                    Ok(()) => {
+                        if let Some(buf) = &ctx.patch_hunks {
+                            for hunk in hunk_bodies(diff) {
+                                buf.lock().push(crate::agent::PatchHunkNotice {
+                                    path: path.to_string(),
+                                    hunk,
+                                });
+                            }
                         }
+                        ToolResult::ok("apply_patch", format!("patched {}", full.display()))
                     }
-                    ToolResult::ok("apply_patch", format!("patched {}", full.display()))
+                    Err(e) => ToolResult::err("apply_patch", e.to_string()),
                 }
-                Err(e) => ToolResult::err("apply_patch", e.to_string()),
-            },
+            }
             Err(e) => ToolResult::err("apply_patch", e),
         }
     })
