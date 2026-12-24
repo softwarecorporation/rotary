@@ -278,13 +278,22 @@ fn group_start(messages: &[Message], system_end: usize, end: usize) -> usize {
 
 fn prune_window(messages: &[Message], config: &CompactionConfig) -> (usize, usize) {
     let system_end = system_prefix_end(messages);
+    // An explicitly over-threshold window leaves extra turns for the fold pass.
+    let tail_budget = if config.keep_recent > config.trigger_threshold {
+        config.keep_recent
+    } else {
+        let prefix_tokens = estimate_messages(&messages[..system_end]);
+        config
+            .keep_recent
+            .min(config.trigger_threshold.saturating_sub(prefix_tokens))
+    };
     // The newest group survives even when it exceeds the entire budget.
     let mut tail_start = group_start(messages, system_end, messages.len());
     let mut preserved_tokens = estimate_messages(&messages[tail_start..]);
     while tail_start > system_end {
         let start = group_start(messages, system_end, tail_start);
         let cost = estimate_messages(&messages[start..tail_start]);
-        if preserved_tokens + cost > config.keep_recent {
+        if preserved_tokens + cost > tail_budget {
             break;
         }
         preserved_tokens += cost;
