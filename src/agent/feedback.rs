@@ -167,15 +167,55 @@ enum Kind {
 #[cfg(feature = "builtin-tools")]
 fn classify(command: &str) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
-    if command.contains([';', '|', '&', '\n', '`', '$', '(', ')'])
-        || command
-            .split_whitespace()
-            .any(|word| matches!(word, "--help" | "--version" | "-h" | "-V"))
-    {
+    if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\']) {
         return None;
     }
     let mut words = command.split_whitespace().skip_while(|s| s.contains('='));
-    match (words.next()?, words.next(), words.next()) {
+    let program = words.next()?;
+    // A successful compile, collection or dry run says nothing about test execution.
+    if words.clone().any(|word| {
+        let word = word.trim_matches(['\'', '"']);
+        let flag = word.split_once('=').map_or(word, |(name, _)| name);
+        matches!(
+            flag,
+            "--help"
+                | "--version"
+                | "-h"
+                | "-V"
+                | "--dry-run"
+                | "--no-run"
+                | "--list"
+                | "--collect-only"
+                | "--collectonly"
+                | "--co"
+                | "--fixtures"
+                | "--fixtures-per-test"
+                | "--funcargs"
+                | "--markers"
+                | "--setup-only"
+                | "--setuponly"
+                | "--setup-plan"
+                | "--setupplan"
+                | "--listTests"
+                | "--list-tests"
+                | "--showConfig"
+                | "--show-config"
+                | "--clearCache"
+                | "--clear-cache"
+        ) || matches!(
+            (program, flag),
+            ("vitest", "list" | "bench" | "init" | "--mergeReports")
+                | ("go", "-c" | "-n" | "-list" | "-test.list" | "-help" | "-i")
+                | (
+                    "make",
+                    "-n" | "-q" | "-t" | "--just-print" | "--recon" | "--question" | "--touch"
+                )
+                | ("jest" | "vitest" | "make", "-v")
+        )
+    }) {
+        return None;
+    }
+    match (program, words.next(), words.next()) {
         ("cargo" | "go" | "make", Some("build" | "check" | "clippy"), _)
         | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("build" | "typecheck")) => {
             Some(Kind::Build)
@@ -222,9 +262,29 @@ impl Summary {
             if line.starts_with("warning:") && !line.contains(" generated ") {
                 counts.warnings += 1;
             }
-            if line.starts_with("test result:")
-                || line.contains(" passed")
-                || line.contains(" failed")
+            // Jest and Vitest also report suites, files and snapshots in the same format.
+            let mut words = line.trim_start_matches('=').split_whitespace();
+            let first = words.next();
+            let pytest = first.is_some_and(|word| word.parse::<u32>().is_ok())
+                && matches!(
+                    words.next().map(|s| s.trim_end_matches(',')),
+                    Some(
+                        "passed"
+                            | "failed"
+                            | "skipped"
+                            | "deselected"
+                            | "xfailed"
+                            | "xpassed"
+                            | "error"
+                            | "errors"
+                            | "warning"
+                            | "warnings"
+                    )
+                );
+            if matches!(kind, Kind::Test)
+                && (line.starts_with("test result:")
+                    || matches!(first, Some("Tests:" | "Tests"))
+                    || pytest)
             {
                 let mut last = 0;
                 for word in line.split_whitespace() {
@@ -456,6 +516,49 @@ mod tests {
     }
 
     #[test]
+    fn non_running_commands_are_not_verification() {
+        for command in [
+            "cargo test --no-run",
+            "cargo test -- '--list'",
+            "cargo test -- --help",
+            "cargo build --dry-run",
+            "python3 -m pytest --collect-only",
+            "pytest --co",
+            "jest --listTests",
+            "npm test -- --showConfig",
+            "vitest list",
+            "go test -c",
+            "go test -list=.",
+            "make -n test",
+            "make test --just-print",
+        ] {
+            assert!(classify(command).is_none(), "{command}");
+        }
+        for command in [
+            "cargo test --no-fail-fast",
+            "go test -count=1",
+            "vitest run",
+        ] {
+            assert!(matches!(classify(command), Some(Kind::Test)), "{command}");
+        }
+    }
+
+    #[test]
+    fn test_counts_exclude_suites_snapshots_and_log_lines() {
+        for (output, expected) in [
+            ("Test Suites: 1 failed, 2 passed, 3 total\nTests: 2 failed, 10 passed, 12 total\nSnapshots: 3 passed, 3 total", (10, 2)),
+            ("Test Files  1 failed | 2 passed (3)\nTests  2 failed | 10 passed (12)", (10, 2)),
+            ("log: 50 passed\n4 suites: 2 passed\n=== 1 failed, 3 passed in 0.30s ===", (3, 1)),
+            ("test result: ok. 2 passed; 0 failed;\ntest result: FAILED. 1 passed; 1 failed;", (3, 1)),
+        ] {
+            let counts = Summary::parse(Kind::Test, 1, output).counts;
+            assert_eq!((counts.passed, counts.failed), expected, "{output}");
+        }
+        let build = Summary::parse(Kind::Build, 0, "2 passed, 1 failed");
+        assert_eq!((build.counts.passed, build.counts.failed), (0, 0));
+    }
+
+    #[test]
     fn parser_is_bounded_and_does_not_treat_pipelines_as_checks() {
         assert!(classify("cargo test | tail").is_none());
         assert!(classify("echo cargo test").is_none());
@@ -516,6 +619,18 @@ mod tests {
             "#!/bin/sh\necho 'test result: ok. 3 passed; 0 failed;'\n",
         )
         .unwrap();
+        let compile_only = runner
+            .execute_tools_sync(
+                &[call(
+                    "compile",
+                    "bash",
+                    json!({"command":"PATH=. cargo test --no-run"}),
+                )],
+                &ctx,
+            )
+            .await;
+        assert!(!compile_only[0].content.contains(MARKER));
+        assert!(overlay(&runner).contains("\"stale\""));
         let passed = runner.execute_tools_sync(&check, &ctx).await;
         assert_eq!(summary(&passed[0])["delta"]["failed"], -1);
         assert_eq!(summary(&passed[0])["delta"]["passed"], 1);
