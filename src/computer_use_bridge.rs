@@ -65,7 +65,7 @@ impl ComputerUseBridge {
     ) -> Result<Value, String> {
         let deadline_at_ms = now_ms().saturating_add(30_000);
         let operation_id = uuid::Uuid::new_v4().simple().to_string();
-        let interaction_mode = interaction_mode(&action, &target);
+        let interaction_mode = checked_mode(&action, &target, Self::foreground_input_allowed())?;
         let mut request = ActionRequest {
             protocol_version: PROTOCOL_VERSION,
             action_version: 1,
@@ -144,6 +144,28 @@ pub(crate) fn require_background_route(
     ))
 }
 
+fn checked_mode(
+    action: &Action,
+    target: &TargetRef,
+    foreground: bool,
+) -> Result<InteractionMode, String> {
+    let mode = interaction_mode(action, target);
+    if mode == InteractionMode::Interactive
+        && matches!(
+            action,
+            Action::TypeText { .. }
+                | Action::Press { .. }
+                | Action::Paste { .. }
+                | Action::Hotkey { .. }
+                | Action::Scroll { .. }
+                | Action::Click { .. }
+        )
+    {
+        require_background_route(foreground, "Global input")?;
+    }
+    Ok(mode)
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -205,6 +227,22 @@ mod tests {
         assert!(refusal.contains("cu_see"));
         require_background_route(true, "coordinate clicks")
             .expect("host opt-in must allow the foreground route");
+    }
+
+    #[test]
+    fn global_keys_need_explicit_host_consent() {
+        let keys = Action::Hotkey {
+            keys: vec!["Enter".into()],
+        };
+        assert!(checked_mode(&keys, &TargetRef::None, false).is_err());
+        assert_eq!(
+            checked_mode(&keys, &TargetRef::None, true).unwrap(),
+            InteractionMode::Interactive
+        );
+        assert_eq!(
+            checked_mode(&keys, &element_target(), false).is_ok(),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
