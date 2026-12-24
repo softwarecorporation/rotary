@@ -649,7 +649,7 @@ mod tests {
                 arguments: serde_json::json!({"path":path,"content":content}).to_string(),
             })
             .collect();
-        for result in agent.execute_tools_sync(&calls, &ctx).await {
+        for result in agent.execute_tools_sync(&calls, &ctx, None).await {
             assert!(!result.is_error, "{}", result.content);
         }
     }
