@@ -52,11 +52,8 @@ impl ToolContext {
 }
 
 fn supported(path: &Path) -> bool {
-    match path.extension().and_then(|s| s.to_str()) {
-        Some("json") => true,
-        Some("rs") => cfg!(feature = "builtin-tools"),
-        _ => false,
-    }
+    let extension = path.extension().and_then(|s| s.to_str());
+    extension == Some("json") || (cfg!(feature = "builtin-tools") && extension == Some("rs"))
 }
 
 #[derive(Default)]
