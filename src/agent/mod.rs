@@ -11,6 +11,22 @@ mod tool_types;
 mod turn;
 pub use tool_types::*;
 
+/// Input waiting for the next provider round. The host owns fallback delivery
+/// when a prompt finishes without another model request.
+#[derive(Clone, Default)]
+pub struct SteeringHandle(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl SteeringHandle {
+    pub fn push(&self, text: String) {
+        let safe = crate::secrets::Redactor::new().redact(&text);
+        self.0.lock().push(safe);
+    }
+
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
 use crate::compaction::{
     apply_compaction_result, compact_messages_semantically, estimate_messages, project_compact,
     CompactionConfig, CompactionResult, RavenArchive,
@@ -635,6 +651,8 @@ pub struct Agent {
     #[cfg(feature = "personality")]
     pub personality: Option<crate::personality::Personality>,
     turn_cancellation: CancellationHandle,
+    steering: SteeringHandle,
+    steering_observer: Option<Box<dyn Fn(String) + Send + Sync>>,
     subagent_manager: crate::subagent::SubagentManager,
     subagent_parent_id: Option<String>,
     subagent_manager_attached: bool,
@@ -731,6 +749,8 @@ impl Agent {
             #[cfg(feature = "personality")]
             personality: None,
             turn_cancellation: CancellationHandle::new(),
+            steering: SteeringHandle::default(),
+            steering_observer: None,
             subagent_manager: crate::subagent::SubagentManager::new(),
             subagent_parent_id: None,
             subagent_manager_attached: false,
@@ -1482,6 +1502,18 @@ impl Agent {
         self.cassette_replay = true;
     }
 
+    /// Queue steering without interrupting an assistant/tool-result pair. After
+    /// `prompt` returns, collect any unsent text before starting the next turn.
+    pub fn steering_handle(&self) -> SteeringHandle {
+        self.steering.clone()
+    }
+
+    /// Notify the host when sanitized steering enters a model request, even
+    /// if the provider fails before sending its first response event.
+    pub fn on_steering(&mut self, observer: impl Fn(String) + Send + Sync + 'static) {
+        self.steering_observer = Some(Box::new(observer));
+    }
+
     pub fn session_handle(&self) -> Arc<RwLock<crate::session::Session>> {
         Arc::clone(&self.session)
     }
@@ -1595,6 +1627,7 @@ impl Agent {
 
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
+        self.steering.take_pending();
         self.messages.write().clear();
         self.session.write().clear();
         if let Some(discovery) = &self.progressive_mcp {
@@ -1823,7 +1856,6 @@ impl Agent {
                 self.deliver_background_result(&call, &result);
             }
 
-            let messages = self.request_messages_with_todo_state();
             let mut base_system =
                 turn::append_active_skills(self.system_prompt.clone(), active_skills.as_deref());
             if self.async_tools.enabled {
@@ -1866,7 +1898,10 @@ impl Agent {
             };
 
             let tool_definitions = self.model_tool_definitions();
-            self.audit_prompt(&messages, &system, &tool_definitions);
+            #[cfg(feature = "providers")]
+            let mut messages = Vec::new();
+            #[cfg(not(feature = "providers"))]
+            let messages = self.request_messages_with_todo_state();
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -1884,20 +1919,38 @@ impl Agent {
                 use crate::provider::StreamEvent;
                 use futures::StreamExt;
                 let mut attempts = 0;
-                let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
-                    self.model_registry
-                        .supports_reasoning_effort_for(provider.id(), &self.model)
-                });
                 'stream_attempt: loop {
                     let result = ctx
                         .cancellation
-                        .run(provider.stream(
-                            &messages,
-                            &system,
-                            &self.model,
-                            &tool_definitions,
-                            reasoning_effort,
-                        ))
+                        .run(async {
+                            // Cancellation can skip this poll entirely. Commit steering only
+                            // here, and reuse the same request for transient retries.
+                            if attempts == 0 {
+                                if iteration > 0 {
+                                    for text in self.steering.take_pending() {
+                                        self.record_message(Message::user(text.clone()));
+                                        if let Some(observer) = &self.steering_observer {
+                                            observer(text);
+                                        }
+                                    }
+                                }
+                                messages = self.request_messages_with_todo_state();
+                                self.audit_prompt(&messages, &system, &tool_definitions);
+                            }
+                            let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
+                                self.model_registry
+                                    .supports_reasoning_effort_for(provider.id(), &self.model)
+                            });
+                            provider
+                                .stream(
+                                    &messages,
+                                    &system,
+                                    &self.model,
+                                    &tool_definitions,
+                                    reasoning_effort,
+                                )
+                                .await
+                        })
                         .await
                         .map_err(|_| AgentError::Cancelled)?;
                     let mut stream = match result {
@@ -1977,7 +2030,8 @@ impl Agent {
 
             #[cfg(not(feature = "providers"))]
             {
-                let _ = (&provider, &messages, &system);
+                self.audit_prompt(&messages, &system, &tool_definitions);
+                let _ = &provider;
                 assistant_content =
                     "[providers feature not enabled — enable with --features providers]"
                         .to_string();
@@ -2188,6 +2242,16 @@ impl Agent {
                     self.emit(Event::PlanDecided {
                         decision: decision.clone(),
                     });
+                    if !matches!(decision, PlanDecision::Approve) {
+                        for call in &tool_calls {
+                            let result = ToolResult::err(
+                                &call.id,
+                                "Error: tool not run because the plan was not approved.",
+                            );
+                            self.record_message(Message::tool(&result.id, &result.content));
+                            self.emit(Event::ToolExecutionEnd(result));
+                        }
+                    }
                     match decision {
                         PlanDecision::Approve => {
                             plan_approved = true;
@@ -4720,6 +4784,7 @@ mod tests {
     struct SteeringProvider {
         session: Arc<RwLock<crate::session::Session>>,
         live: Arc<RwLock<Vec<Message>>>,
+        steering: SteeringHandle,
         calls: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
     }
 
@@ -4752,6 +4817,7 @@ mod tests {
                 let steer = Message::user("steer");
                 self.session.write().append_message(&steer);
                 self.live.write().push(steer);
+                self.steering.push("after tools".into());
                 Ok(Box::new(futures::stream::iter([
                     Ok(crate::provider::StreamEvent::ToolCall(ToolCall {
                         id: "call_1".into(),
@@ -4761,11 +4827,81 @@ mod tests {
                     Ok(crate::provider::StreamEvent::Done),
                 ])))
             } else {
+                self.steering.push("next prompt".into());
                 Ok(Box::new(futures::stream::iter([Ok(
                     crate::provider::StreamEvent::Done,
                 )])))
             }
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_during_tool_preserves_pending_steering() {
+        let mut agent = Agent::new();
+        let cancellation = agent.cancellation_handle();
+        let registry = ToolRegistry::new();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "noop",
+                "noop",
+                "{}",
+                Box::new(move |_ctx, _args| {
+                    cancellation.cancel();
+                    Box::pin(async { ToolResult::ok("call_1", "ok") })
+                }),
+            )
+            .with_effect(ToolEffect::Read),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(SteeringProvider {
+            session: agent.session_handle(),
+            live: agent.messages_handle(),
+            steering: agent.steering_handle(),
+            calls: Default::default(),
+        }));
+
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(agent.steering_handle().take_pending(), ["after tools"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "after tools"));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_at_message_start_keeps_unsent_steering() {
+        let (mut agent, _, calls) = looping_agent(1);
+        let cancellation = agent.cancellation_handle();
+        let steering = agent.steering_handle();
+        let starts = AtomicUsize::new(0);
+        agent.subscribe(move |event| {
+            if let Event::MessageStart {
+                role: Role::Assistant,
+            } = event
+            {
+                match starts.fetch_add(1, Ordering::SeqCst) {
+                    0 => steering.push("queued".into()),
+                    1 => cancellation.cancel(),
+                    _ => (),
+                }
+            }
+        });
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.steering_handle().take_pending(), ["queued"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "queued"));
     }
 
     #[cfg(feature = "providers")]
@@ -4788,12 +4924,15 @@ mod tests {
         agent.set_provider(Arc::new(SteeringProvider {
             session: agent.session_handle(),
             live: agent.messages_handle(),
+            steering: agent.steering_handle(),
             calls: Arc::clone(&calls),
         }));
         agent.prompt("hello").await.unwrap();
         let calls = calls.lock();
         assert!(calls.len() >= 2, "expected a second tool iteration");
         assert!(!calls[0].iter().any(|c| c == "steer"));
+        assert!(calls[1].ends_with(&["ok".into(), "after tools".into()]));
+        assert_eq!(agent.steering_handle().take_pending(), ["next prompt"]);
         assert!(
             calls[1].iter().any(|c| c == "steer"),
             "mid-turn append_message not observed on the next iteration: {:?}",
@@ -5159,6 +5298,13 @@ mod tests {
             "wrong approach".into(),
         ))));
         let seen = event_sink(&mut agent);
+        let results = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&results);
+        agent.subscribe(move |event| {
+            if let Event::ToolExecutionEnd(result) = event {
+                sink.lock().push(result.clone());
+            }
+        });
         agent.prompt("go").await.unwrap();
 
         assert_eq!(
@@ -5167,6 +5313,16 @@ mod tests {
             "a rejected plan still ran its tools"
         );
         assert!(seen.lock().iter().any(|l| l == "plan_proposed:1"));
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+        assert!(history[2].content.starts_with("Error:"));
+        assert_eq!(history[3].role, Role::User);
+        let results = results.lock();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        assert_eq!(results[0].id, "call_1");
+        assert_eq!(results[0].content, history[2].content);
         assert!(
             message_texts(&agent)
                 .iter()
@@ -5215,6 +5371,9 @@ mod tests {
             provider_calls.load(Ordering::SeqCst) > 1,
             "revision did not loop back to the model"
         );
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert!(
             message_texts(&agent)
                 .iter()
