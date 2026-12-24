@@ -1378,6 +1378,19 @@ impl Agent {
         self.cache_stats.stats()
     }
 
+    fn record_usage(&mut self, usage: TokenUsage, estimated: bool) {
+        if !estimated {
+            self.cache_stats.record_tokens(usage);
+        }
+        self.session_cost
+            .record(&self.model, usage, &self.pricing_registry);
+        self.emit(Event::Usage {
+            model: self.model.clone(),
+            usage,
+            estimated,
+        });
+    }
+
     fn check_budget(&self) -> Option<String> {
         self.budget
             .as_ref()
@@ -1996,6 +2009,14 @@ impl Agent {
                 use futures::StreamExt;
                 let mut attempts = 0;
                 'stream_attempt: loop {
+                    if attempts > 0 {
+                        if let Some(reason) = self.check_budget() {
+                            self.emit(Event::BudgetExceeded {
+                                reason: reason.clone(),
+                            });
+                            return Err(AgentError::BudgetExceeded(reason));
+                        }
+                    }
                     let result = ctx
                         .cancellation
                         .run(async {
@@ -2107,6 +2128,12 @@ impl Agent {
                                 if !tool_calls.is_empty() {
                                     break 'stream_attempt;
                                 }
+                                // These attempts bypass normal completion accounting.
+                                // Consume their last usage snapshot before returning or
+                                // retrying so the next attempt cannot inherit it.
+                                if let Some(usage) = provider_usage.take() {
+                                    self.record_usage(usage, false);
+                                }
                                 if e.is_transient() && attempts < 2 {
                                     attempts += 1;
                                     assistant_content.clear();
@@ -2164,16 +2191,7 @@ impl Agent {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
             });
-            if !estimated {
-                self.cache_stats.record_tokens(usage);
-            }
-            self.session_cost
-                .record(&self.model, usage, &self.pricing_registry);
-            self.emit(Event::Usage {
-                model: self.model.clone(),
-                usage,
-                estimated,
-            });
+            self.record_usage(usage, estimated);
             self.emit(Event::ContextUsage {
                 used_tokens: self.context_tokens(),
                 context_window,
@@ -3041,18 +3059,27 @@ impl Agent {
             );
         }
 
+        // Tagged edits have their own executor but share the host's edit permission.
+        let permission = if resolved_name == "hashline_edit" {
+            if policy.denylist.contains(&resolved_name) {
+                return ToolResult::err(&call.id, "denied by policy");
+            }
+            "edit"
+        } else {
+            resolved_name.as_str()
+        };
         // Policy evaluate without Approver (pi: beforeToolCall is separate async gate).
         let mut decision = match authorizer {
             Some(auth) => auth.authorize(
                 policy,
-                &resolved_name,
+                permission,
                 &call.arguments,
                 None,
                 Some(ctx.workspace_root.as_path()),
             ),
             None => PolicyAuthorizer::new().authorize(
                 policy,
-                &resolved_name,
+                permission,
                 &call.arguments,
                 None,
                 Some(ctx.workspace_root.as_path()),
@@ -3061,13 +3088,13 @@ impl Agent {
         if decision == Decision::Ask {
             if let Some(asks) = &ctx.permission_asks {
                 asks.lock().push(PermissionAsk {
-                    tool: resolved_name.clone(),
+                    tool: permission.to_owned(),
                     paths: paths_from_args(&call.arguments),
                 });
             }
             let ask_call = ToolCall {
                 id: call.id.clone(),
-                name: resolved_name.clone(),
+                name: permission.to_owned(),
                 arguments: call.arguments.clone(),
             };
             if let Some(app) = async_approver {
@@ -3654,6 +3681,170 @@ mod tests {
     use crate::models::ModelInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[cfg(feature = "providers")]
+    mod stream_usage {
+        use super::*;
+        use crate::provider::{ProviderError, StreamEvent, StreamResult};
+        use std::collections::VecDeque;
+
+        type Attempt = Vec<Result<StreamEvent, ProviderError>>;
+
+        struct ScriptedProvider {
+            attempts: parking_lot::Mutex<VecDeque<Attempt>>,
+            trace: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ScriptedProvider {
+            fn id(&self) -> &str {
+                "stream-usage-test"
+            }
+
+            fn name(&self) -> &str {
+                self.id()
+            }
+
+            async fn stream(
+                &self,
+                _messages: &[Message],
+                _system: &Option<String>,
+                _model: &str,
+                _tools: &[serde_json::Value],
+                _reasoning_effort: Option<&str>,
+            ) -> Result<StreamResult, ProviderError> {
+                self.trace.lock().push("request");
+                let attempt = self.attempts.lock().pop_front().expect("unexpected retry");
+                Ok(Box::new(futures::stream::iter(attempt)))
+            }
+        }
+
+        fn agent(attempts: Vec<Attempt>) -> (Agent, Arc<parking_lot::Mutex<Vec<&'static str>>>) {
+            let trace = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let mut agent = Agent::new();
+            agent.set_model("gpt-4o");
+            agent.async_tools.enabled = false;
+            agent.set_provider(Arc::new(ScriptedProvider {
+                attempts: parking_lot::Mutex::new(attempts.into()),
+                trace: Arc::clone(&trace),
+            }));
+            let sink = Arc::clone(&trace);
+            agent.subscribe(move |event| match event {
+                Event::Usage { estimated, .. } => {
+                    sink.lock()
+                        .push(if *estimated { "estimated" } else { "actual" })
+                }
+                Event::MessageEnd { .. } => sink.lock().push("message_end"),
+                Event::AgentEnd => sink.lock().push("agent_end"),
+                Event::BudgetExceeded { .. } => sink.lock().push("budget"),
+                _ => (),
+            });
+            (agent, trace)
+        }
+
+        fn usage(input_tokens: usize) -> Result<StreamEvent, ProviderError> {
+            Ok(StreamEvent::Usage(TokenUsage {
+                input_tokens,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cache_write_tokens: 40,
+            }))
+        }
+
+        fn failed(input_tokens: usize) -> Attempt {
+            vec![
+                usage(input_tokens),
+                Err(ProviderError::Http("reset".into())),
+            ]
+        }
+
+        #[tokio::test]
+        async fn errors_record_actual_usage_once_without_completing_message() {
+            for retry in [false, true] {
+                let attempts = if retry {
+                    vec![failed(100), failed(200), failed(300)]
+                } else {
+                    vec![vec![
+                        usage(50),
+                        usage(100),
+                        Err(ProviderError::Api("incomplete response".into())),
+                    ]]
+                };
+                let (mut agent, trace) = agent(attempts);
+                assert!(matches!(
+                    agent.prompt("hello").await,
+                    Err(AgentError::Provider(_))
+                ));
+                let calls = if retry { 3 } else { 1 };
+                assert_eq!(*trace.lock(), ["request", "actual"].repeat(calls));
+                assert_eq!(agent.session_cost.turn_count(), calls);
+                assert_eq!(
+                    agent.session_cost.total_input_tokens(),
+                    if retry { 600 } else { 100 }
+                );
+                assert_eq!(agent.session_cost.total_output_tokens(), calls * 20);
+                assert_eq!(agent.cache_stats().cache_read_tokens, calls * 30);
+                assert_eq!(agent.cache_stats().cache_write_tokens, calls * 40);
+                assert!(agent.total_cost() > 0.0);
+                assert_eq!(agent.request_messages().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn retry_accounts_before_request_without_reusing_stale_usage() {
+            for actual in [false, true] {
+                let mut completion = vec![Ok(StreamEvent::Delta("done".into()))];
+                if actual {
+                    completion.push(usage(200));
+                }
+                completion.push(Ok(StreamEvent::Done));
+                let (mut agent, trace) = agent(vec![failed(100), completion]);
+                agent.prompt("hello").await.unwrap();
+                assert_eq!(
+                    *trace.lock(),
+                    [
+                        "request",
+                        "actual",
+                        "request",
+                        "message_end",
+                        if actual { "actual" } else { "estimated" },
+                        "agent_end"
+                    ]
+                );
+                assert_eq!(agent.session_cost.turn_count(), 2);
+                let entries = agent.session_cost.entries();
+                assert_eq!(entries[0].usage.input_tokens, 100);
+                assert_eq!(
+                    entries[1].usage.input_tokens,
+                    if actual {
+                        200
+                    } else {
+                        estimate_messages(&[Message::user("hello")])
+                    }
+                );
+                assert_eq!(
+                    agent.cache_stats().cache_read_tokens,
+                    if actual { 60 } else { 30 }
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_usage_exhausting_budget_prevents_retry() {
+            let (mut agent, trace) = agent(vec![failed(1_000_000)]);
+            agent.set_budget(AgentBudget {
+                max_cost: Some(0.01),
+                ..Default::default()
+            });
+            assert!(matches!(
+                agent.prompt("hello").await,
+                Err(AgentError::BudgetExceeded(_))
+            ));
+            assert_eq!(*trace.lock(), ["request", "actual", "budget"]);
+            assert_eq!(agent.session_cost.turn_count(), 1);
+            assert_eq!(agent.session_cost.total_input_tokens(), 1_000_000);
+        }
+    }
 
     static PARALLEL_DELAY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -4303,10 +4494,21 @@ mod tests {
             name: "hashline_edit".into(),
             arguments: serde_json::json!({"path":"notes.txt", "tag":tag, "script":"PUT 2: gamma\n"}).to_string(),
         };
+        for denied in ["edit", "hashline_edit"] {
+            let mut policy = Policy::workspace_write();
+            policy.denylist.push(denied.into());
+            agent.set_policy(policy);
+            assert!(agent.execute_single_tool(&edit, &ctx).await.1.is_error);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
+        }
+        let mut policy = Policy::workspace_write();
+        policy.allowlist.push("edit".into());
+        agent.set_policy(policy);
         let (_, result) = agent.execute_single_tool(&edit, &ctx).await;
         assert!(!result.is_error, "{}", result.content);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
         assert!(agent.execute_single_tool(&edit, &ctx).await.1.is_error);
+        assert_eq!(agent.hunk_log().read().len(), 1);
     }
 
     #[tokio::test]

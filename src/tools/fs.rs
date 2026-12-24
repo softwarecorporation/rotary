@@ -275,16 +275,16 @@ pub(crate) fn exec_hashline_edit(ctx: Arc<ToolContext>, args: String) -> ToolFut
             .visible_for_any([&path, &display], &tag);
         match crate::hashline::apply(&content, &tag, &script, &visible, family) {
             Ok(next) => {
-                if let Some(log) = &ctx.hunk_log {
-                    log.write().record(crate::hashline::HunkCheckpoint {
-                        path: path.clone(),
-                        before: content.clone(),
-                        after: next.clone(),
-                        tag: tag.clone(),
-                    });
-                }
                 match write_file(&ctx, &path, &full, Some(&content), &next).await {
                     Ok(_) => {
+                        if let Some(log) = &ctx.hunk_log {
+                            log.write().record(crate::hashline::HunkCheckpoint {
+                                path: path.clone(),
+                                before: content,
+                                after: next,
+                                tag,
+                            });
+                        }
                         ctx.hashline_sight.write().forget(&path);
                         let display = full
                             .strip_prefix(&ctx.workspace_root)
