@@ -609,6 +609,8 @@ pub struct Agent {
     subagent_provider: Option<Arc<dyn Provider>>,
     pub max_tool_iterations: usize,
     pub auto_compact_after: usize,
+    /// Shorten old command and search output in provider requests under pressure.
+    pub fold_tool_results: bool,
     /// Opt-in session todo engine. `None` preserves the historical builtin tool.
     /// When enabled, each provider request receives a fresh, transient todo
     /// snapshot without adding it to the durable message history.
@@ -720,6 +722,7 @@ impl Agent {
             subagent_provider: None,
             max_tool_iterations: 50,
             auto_compact_after: 0,
+            fold_tool_results: false,
             todo_config: None,
             todo_state: Arc::new(RwLock::new(TodoState::default())),
             hashline_sight: Arc::new(RwLock::new(crate::hashline::HashlineSight::new())),
@@ -1459,11 +1462,43 @@ impl Agent {
         self.messages.write().push(message);
     }
 
+    fn projected_history(&self) -> Vec<Message> {
+        let mut msgs = self.session.read().provider_messages();
+        if self.fold_tool_results {
+            let threshold = self.auto_compact_threshold();
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            if estimate_messages(&msgs) + system >= threshold - threshold / 4 {
+                crate::compaction::fold_old_outputs(&mut msgs);
+            }
+        }
+        msgs
+    }
+
     fn request_messages(&self) -> Vec<Message> {
-        let msgs = self.session.read().provider_messages();
+        let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        if tokens >= self.auto_compact_threshold() {
-            project_compact(&msgs, &self.compaction_config()).messages
+        let mut config = self.compaction_config();
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            // The newest input can itself exceed keep_recent. Never drop it
+            // or return a tool result without its assistant call.
+            let mut start = msgs.len().saturating_sub(1);
+            while start > 0 && msgs[start].role == Role::Tool {
+                start -= 1;
+            }
+            config.keep_recent = config
+                .keep_recent
+                .max(estimate_messages(&msgs[start..]) + msgs.len() - start);
+        }
+        if tokens >= config.trigger_threshold {
+            project_compact(&msgs, &config).messages
         } else {
             msgs
         }
@@ -1771,7 +1806,15 @@ impl Agent {
             context_window,
             auto_compact_at,
         });
-        if tokens >= auto_compact_at {
+        if tokens >= auto_compact_at
+            && (!self.fold_tool_results
+                || estimate_messages(&self.projected_history())
+                    + self
+                        .system_prompt
+                        .as_deref()
+                        .map_or(0, crate::compaction::estimate_tokens)
+                    >= auto_compact_at)
+        {
             self.compact("auto-compact before prompt");
         }
 
@@ -4556,6 +4599,56 @@ mod tests {
         assert!(agent.messages.read().is_empty());
         assert_eq!(agent.message_count(), 0);
         assert!(agent.request_messages().is_empty());
+    }
+
+    #[test]
+    fn fold_only_old_search_results_in_requests_under_pressure() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 6_000;
+        agent.append_message(Message::system("preserve"));
+        let output = "語".repeat(4_000);
+        for (id, name) in [
+            ("old", "code_intel"),
+            ("file", "read"),
+            ("recent", "bash"),
+            ("new", "ls"),
+        ] {
+            agent.append_message(Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            agent.append_message(Message::tool(
+                id,
+                if id == "old" {
+                    &output
+                } else {
+                    &output[..3000]
+                },
+            ));
+        }
+        let original = agent.session.read().provider_messages();
+        assert_eq!(agent.projected_history(), original);
+        agent.fold_tool_results = true;
+        let request = agent.request_messages();
+        assert_eq!(request[..2], original[..2]);
+        assert_eq!(request[2].tool_call_id.as_deref(), Some("old"));
+        assert!(request[2].content.contains("omitted"));
+        assert_eq!(request[3..], original[3..]);
+        assert_eq!(agent.session.read().provider_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.set_system_prompt("a".repeat(10_500));
+        assert_eq!(agent.request_messages(), request);
+        agent.auto_compact_after = 100_000;
+        assert_eq!(agent.request_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.append_message(Message::user("q".repeat(10_000)));
+        let pruned = agent.request_messages();
+        assert!(estimate_messages(&pruned) + 3500 <= 10_000);
+        assert_eq!(pruned.last().unwrap().role, Role::User);
     }
 
     #[test]
