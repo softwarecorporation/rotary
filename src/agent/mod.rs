@@ -2910,13 +2910,11 @@ impl Agent {
         let discovery = discovery.filter(|_| {
             resolved_name == progressive_mcp::NAME && !tools.contains(progressive_mcp::NAME)
         });
+        if let Some(discovery) = discovery.filter(|_| decision != Decision::Allow) {
+            discovery.record_veto();
+        }
         match decision {
-            Decision::Deny => {
-                if let Some(discovery) = discovery {
-                    discovery.record_veto();
-                }
-                ToolResult::err(&call.id, "denied by policy")
-            }
+            Decision::Deny => ToolResult::err(&call.id, "denied by policy"),
             Decision::Ask => {
                 // No Approver, or Approver returned Ask: tool fails this turn.
                 // Prefer AsyncApprover / ChannelApprover for interactive Allow.
@@ -2924,8 +2922,13 @@ impl Agent {
             }
             Decision::Allow => {
                 if let Some(discovery) = discovery {
-                    let mut result =
-                        discovery.run(tools, discovery_scope, extra_allowed_tools, call);
+                    let mut result = discovery.run(
+                        tools,
+                        discovery_scope,
+                        scope_profile,
+                        extra_allowed_tools,
+                        call,
+                    );
                     result.content = crate::secrets::Redactor::new().redact(&result.content);
                     return result;
                 }
