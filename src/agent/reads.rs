@@ -2,31 +2,50 @@
 //! contribute to overwrite coverage, independently of repeat suppression.
 use crate::snapshot::digest_bytes;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // Scope each dispatch independently, including nested agents with tracking off.
 tokio::task_local! {
-    pub(super) static ACTIVE: Option<Arc<ReadTracker>>;
+    pub(super) static ACTIVE: Option<(Arc<ReadTracker>, String)>;
 }
 
 pub(crate) fn current() -> Option<Arc<ReadTracker>> {
-    ACTIVE.try_with(Clone::clone).ok().flatten()
+    ACTIVE
+        .try_with(|active| active.as_ref().map(|(tracker, _)| tracker.clone()))
+        .ok()
+        .flatten()
 }
 
 #[derive(Default)]
 pub(crate) struct ReadTracker(Mutex<BTreeMap<PathBuf, Observation>>);
 
-pub(super) type PipelineReads = std::collections::HashMap<String, Arc<ReadTracker>>;
+pub(super) type PipelineReads = HashMap<String, Arc<ReadTracker>>;
+
+struct InlineRead {
+    source: (String, String), // provider call ID and digest of the delivered body
+    lines: Vec<usize>,
+    suppress_next: bool,
+}
 
 #[derive(Default)]
 struct Observation {
     digest: String,
     len: u64,
     line_count: usize,
-    seen_lines: HashSet<usize>,
-    ranges: HashSet<ReadRange>,
+    ranges: HashMap<ReadRange, InlineRead>,
+}
+
+impl Observation {
+    fn complete(&self) -> bool {
+        self.ranges
+            .values()
+            .flat_map(|read| &read.lines)
+            .collect::<HashSet<_>>()
+            .len()
+            == self.line_count
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -44,12 +63,27 @@ impl ReadTracker {
         self.0.lock().remove(path);
     }
 
-    pub(super) fn publish(&self, staged: &Self) {
+    pub(super) fn retain_visible(&self, messages: &[super::Message]) {
+        let visible: HashSet<_> = messages
+            .iter()
+            .filter(|m| m.role == super::Role::Tool)
+            .filter_map(|m| Some((m.tool_call_id.clone()?, digest_bytes(m.content.as_bytes()))))
+            .collect();
+        self.0.lock().retain(|_, file| {
+            file.ranges.retain(|_, read| visible.contains(&read.source));
+            !file.ranges.is_empty()
+        });
+    }
+
+    pub(super) fn publish(&self, staged: &Self, id: &str, output: &str) {
         let mut files = self.0.lock();
-        for (path, read) in std::mem::take(&mut *staged.0.lock()) {
+        for (path, mut read) in std::mem::take(&mut *staged.0.lock()) {
+            // Only the enclosing pipeline result appears in provider history.
+            for range in read.ranges.values_mut() {
+                range.source = (id.to_owned(), digest_bytes(output.as_bytes()));
+            }
             let file = files.entry(path).or_default();
             if file.digest == read.digest {
-                file.seen_lines.extend(read.seen_lines);
                 file.ranges.extend(read.ranges);
             } else {
                 *file = read;
@@ -89,8 +123,13 @@ impl ReadTracker {
             line_count: content.lines().count(),
             ..Observation::default()
         });
-        // Consume the key on elision so a third request always restores the body.
-        if !force && file.ranges.remove(&range) {
+        // Elision consumes suppression, not the earlier inline result's coverage.
+        if !force
+            && file
+                .ranges
+                .get_mut(&range)
+                .is_some_and(|read| std::mem::take(&mut read.suppress_next))
+        {
             let header_len = match range {
                 ReadRange::Plain { .. } => 0,
                 ReadRange::Tagged { .. } => output.find('\n').map_or(0, |i| i + 1),
@@ -99,16 +138,22 @@ impl ReadTracker {
             output.push_str("Unchanged since previous read of this range. Repeat or use force=true to show content again.");
             return;
         }
-        file.ranges.insert(range);
-        file.seen_lines.extend(visible);
+        let id = ACTIVE
+            .with(|active| active.as_ref().map(|(_, id)| id.clone()))
+            .unwrap_or_default();
+        file.ranges.insert(
+            range,
+            InlineRead {
+                source: (id, digest_bytes(output.as_bytes())),
+                lines: visible.collect(),
+                suppress_next: true,
+            },
+        );
     }
 
     pub(crate) fn check_overwrite(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let files = self.0.lock();
-        let Some(file) = files
-            .get(path)
-            .filter(|f| f.seen_lines.len() == f.line_count)
-        else {
+        let Some(file) = files.get(path).filter(|f| f.complete()) else {
             return Err(std::io::Error::other("Read the full file before overwriting it. Use smaller offset/limit ranges to cover every line without spilling, or use a targeted edit."));
         };
         if digest_bytes(bytes) != file.digest {
@@ -129,7 +174,7 @@ impl ReadTracker {
             .0
             .lock()
             .get(path)
-            .filter(|f| f.seen_lines.len() == f.line_count)
+            .filter(|f| f.complete())
             .map(|f| f.len);
         let mut file = match tokio::fs::File::create_new(path).await {
             Ok(file) => file,
@@ -203,7 +248,7 @@ impl ReadTracker {
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::{Agent, ToolCall, ToolRegistry, ToolResult};
+    use crate::agent::{Agent, Message, ToolCall, ToolRegistry, ToolResult};
     use crate::permissions::Policy;
     use std::sync::Arc;
 
@@ -488,6 +533,66 @@ mod tests {
         assert!(reads.stale_warning().await.is_none());
         assert!(run(&agent, "write", WRITE).await.is_error);
         assert!(run(&agent, "read", READ).await.content.contains("changed"));
+    }
+
+    async fn record_inline(agent: &Agent, id: &str, name: &str, args: &str) {
+        agent.record_message(Message::user("question".repeat(100)));
+        let call = ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        agent.record_message(Message::assistant_with_tools("", vec![call.clone()]));
+        let (_, result) = agent
+            .execute_single_tool(&call, &Arc::new(agent.tool_context()))
+            .await;
+        assert!(!result.is_error && result.spill.is_none());
+        agent.record_message(Message::tool(id, result.content));
+    }
+
+    #[tokio::test]
+    async fn request_pruning_keeps_only_reads_still_in_the_request() {
+        let (dir, mut agent) = fixture();
+        std::fs::write(dir.path().join("b"), "old file").unwrap();
+        agent.set_read_tracking_enabled(true);
+        agent.auto_compact_after = 100;
+        record_inline(&agent, "old", "read", r#"{"path":"b"}"#).await;
+        record_inline(&agent, "latest", "read", READ).await;
+        for _ in 0..2 {
+            let request = agent.request_messages();
+            assert!(!request.iter().any(|m| m.content.contains("old file")));
+            assert!(request.last().unwrap().content.contains("three"));
+        }
+        assert!(!run(&agent, "write", WRITE).await.is_error);
+        assert!(
+            run(&agent, "write", r#"{"path":"b","content":"new"}"#)
+                .await
+                .is_error
+        );
+        assert!(run(&agent, "read", r#"{"path":"b"}"#)
+            .await
+            .content
+            .contains("old file"));
+    }
+
+    #[tokio::test]
+    async fn pruning_drops_old_lines_but_keeps_selected_pipeline_lines() {
+        let (_dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        agent.auto_compact_after = 100;
+        let head = r#"{"path":"a","limit":1}"#;
+        let tail = r#"{"steps":[{"id":"tail","tool":"read","arguments":{"path":"a","offset":1}}],"output":{"select":[{"step":"tail"}]}}"#;
+        record_inline(&agent, "call", "read", head).await;
+        record_inline(&agent, "call", "tool_pipeline", tail).await;
+        assert!(agent
+            .request_messages()
+            .last()
+            .unwrap()
+            .content
+            .contains("three"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        assert!(run(&agent, "read", head).await.content.contains("one"));
+        assert!(!run(&agent, "write", WRITE).await.is_error);
     }
 
     #[tokio::test]

@@ -169,7 +169,7 @@ impl Agent {
                 if let (Some(reads), Some(mut staged)) = (&self.reads, staged) {
                     for step in visible {
                         if let Some(read) = staged.remove(&format!("{}:{step}", call.id)) {
-                            reads.publish(&read);
+                            reads.publish(&read, &call.id, &output);
                         }
                     }
                 }
