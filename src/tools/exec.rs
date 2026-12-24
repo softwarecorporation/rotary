@@ -487,6 +487,9 @@ impl OwnedProcessGroup {
                 control
                     .signals
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(target_os = "linux")]
+                kill_owned_group(self.pid)?;
+                #[cfg(not(target_os = "linux"))]
                 let _ = bounded_control_command(
                     "/bin/kill",
                     &["-KILL", "--", &format!("-{}", self.pid)],
@@ -514,12 +517,143 @@ impl OwnedProcessGroup {
     }
 }
 
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn kill_owned_group(pid: u32) -> Result<(), String> {
+    use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
+
+    // kill(-1, ...) is a broadcast. Never truncate, target our own group,
+    // or release the direct child's PID while checking ownership.
+    let group = i32::try_from(pid)
+        .ok()
+        .filter(|&n| n > 1)
+        .and_then(Pid::from_raw)
+        .ok_or("invalid process group id")?;
+    if group == process::getpgrp() || process::getpgid(Some(group)) != Ok(group) {
+        return Err("process group leader not confirmed".into());
+    }
+    process::waitid(
+        WaitId::Pid(group),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map_err(|e| format!("process group ownership not confirmed: {e}"))?;
+    process::kill_process_group(group, Signal::KILL)
+        .map_err(|e| format!("process group signal failed: {e}"))
+}
+
 #[cfg(unix)]
 fn inspect_process_group(pid: u32, timeout: Duration) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    if matches!(std::path::Path::new("/bin/ps").try_exists(), Ok(false)) {
+        return inspect_proc_group(std::path::Path::new("/proc"), pid, timeout)
+            .map_err(|e| format!("process group inspection via /proc failed: {e}"));
+    }
     let bytes = bounded_control_command("/bin/ps", &["-e", "-o", "pgid=", "-o", "stat="], timeout)?;
     let table = String::from_utf8(bytes)
         .map_err(|_| "process inspection returned invalid text".to_string())?;
     process_group_stopped(pid, &table)
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn inspect_proc_group(
+    root: &std::path::Path,
+    pid: u32,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+
+    let deadline = Instant::now() + timeout;
+    // hidepid can silently omit descendants with different credentials.
+    let mounts = std::fs::read_to_string(root.join("self/mounts"))?;
+    let mut visible = false;
+    for line in mounts.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.nth(1) != Some("/proc") {
+            continue;
+        }
+        if visible || fields.next() != Some("proc") {
+            return Err(Error::other("ambiguous proc mount"));
+        }
+        let options = fields
+            .next()
+            .ok_or_else(|| Error::other("missing proc options"))?;
+        for option in options.split(',') {
+            if option.starts_with("hidepid=") && !matches!(option, "hidepid=0" | "hidepid=off") {
+                return Err(Error::other("restricted proc mount"));
+            }
+        }
+        visible = true;
+    }
+    if !visible
+        || std::fs::read_link(root.join("self"))?
+            != std::path::Path::new(&std::process::id().to_string())
+    {
+        return Err(Error::other("missing or mismatched proc namespace"));
+    }
+
+    // Recheck a quiet scan: a dying member may have forked behind the
+    // directory cursor. A disappearance between readdir and stat resets it.
+    let mut quiet = false;
+    loop {
+        let mut leader = false;
+        let mut raced = false;
+        for entry in std::fs::read_dir(root)? {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(number) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let stat = match std::fs::read(entry.path().join("stat")) {
+                Err(e)
+                    if number != pid
+                        && (e.kind() == ErrorKind::NotFound
+                            || e.raw_os_error()
+                                == Some(rustix::io::Errno::SRCH.raw_os_error())) =>
+                {
+                    raced = true;
+                    continue;
+                }
+                result => result?,
+            };
+            let (group, zombie) = proc_group_state(number, &stat)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid proc stat"))?;
+            if group == pid {
+                if !zombie {
+                    return Ok(false);
+                }
+                leader |= number == pid;
+            }
+        }
+        if !leader {
+            return Err(Error::other("unreaped process group leader not visible"));
+        }
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if quiet && !raced {
+            return Ok(true);
+        }
+        quiet = !raced;
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn proc_group_state(number: u32, stat: &[u8]) -> Option<(u32, bool)> {
+    // comm is arbitrary bytes, including spaces, newlines and ')'.
+    let rest = stat.strip_prefix(format!("{number} (").as_bytes())?;
+    let end = rest.iter().rposition(|&b| b == b')')?;
+    let tail = std::str::from_utf8(&rest[end + 1..])
+        .ok()?
+        .strip_prefix(' ')?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next().filter(|s| s.len() == 1)?;
+    let group = fields.nth(1)?.parse().ok()?; // field 5: pgrp
+
+    // A zombie thread-group leader may still have live threads.
+    let threads = fields.nth(14)?.parse::<u32>().ok()?; // field 20: num_threads
+    Some((group, state == "Z" && threads == 1))
 }
 
 #[cfg(unix)]
@@ -800,6 +934,89 @@ fn parse_args(args: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn native_group_signal_terminates_owned_child_without_reaping_it() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut child = Command::new("sleep")
+            .arg("3")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        kill_owned_group(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_process_stopped(pid: u32) {
+        match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => assert!(
+                proc_group_state(pid, &stat).unwrap().1,
+                "process still live"
+            ),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn assert_process_stopped(pid: u32) {
+        let observed = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&observed.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim().starts_with('Z'),
+            "process still executes: {state}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_group_handles_arbitrary_comm_and_live_threads() {
+        for (state, threads, stopped) in [("S", 1, false), ("Z", 2, false), ("Z", 1, true)] {
+            let mut stat = b"7 (a) Z 1 22\n\xff) ".to_vec();
+            stat.extend(format!("{state} 1 42 {}{threads} 0\n", "0 ".repeat(14)).bytes());
+            assert_eq!(proc_group_state(7, &stat), Some((42, stopped)));
+            assert_eq!(proc_group_state(8, &stat), None);
+        }
+        assert_eq!(proc_group_state(7, b"7 (truncated) Z 1 42"), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn proc_group_requires_visible_leader_and_complete_scan() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pid = std::process::id();
+        let child = pid + 1;
+        std::os::unix::fs::symlink(pid.to_string(), root.join("self")).unwrap();
+        fs::create_dir(root.join(pid.to_string())).unwrap();
+        let mounts = root.join("self/mounts");
+        fs::write(&mounts, "proc /proc proc rw 0 0\n").unwrap();
+        let inspect = || inspect_proc_group(root, pid, Duration::from_millis(100));
+        let record =
+            |n, group, state| format!("{n} (sh) {state} 1 {group} {}1 0\n", "0 ".repeat(14));
+        assert!(inspect().is_err());
+        fs::write(root.join("self/stat"), record(pid, pid, 'Z')).unwrap();
+        assert!(inspect().unwrap());
+        let member = root.join(child.to_string());
+        fs::create_dir(&member).unwrap();
+        assert!(inspect_proc_group(root, pid, Duration::from_millis(5)).is_err());
+        let stat = member.join("stat");
+        fs::write(&stat, record(child, pid, 'S')).unwrap();
+        assert!(!inspect().unwrap());
+        fs::write(&stat, record(child, child, 'R')).unwrap();
+        assert!(inspect().unwrap());
+        fs::write(&stat, "malformed").unwrap();
+        assert!(inspect().is_err());
+        fs::write(&stat, record(child, pid, 'Z')).unwrap();
+        assert!(inspect().unwrap());
+        fs::write(&mounts, "proc /proc proc rw,hidepid=2 0 0\n").unwrap();
+        assert!(inspect().is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn shell_exit_wait_settles_inherited_and_redirected_descendants() {
@@ -814,15 +1031,7 @@ mod tests {
             let elapsed = start.elapsed();
             let pid = output.stdout.trim().parse::<u32>().unwrap();
             registry.shutdown().unwrap();
-            let observed = Command::new("/bin/ps")
-                .args(["-p", &pid.to_string(), "-o", "stat="])
-                .output()
-                .unwrap();
-            let state = String::from_utf8_lossy(&observed.stdout);
-            assert!(
-                state.trim().is_empty() || state.trim().starts_with('Z'),
-                "descendant still executes after successful wait: {state}"
-            );
+            assert_process_stopped(pid);
             assert!(
                 elapsed < Duration::from_secs(1),
                 "inherited pipe join exceeded wait/cleanup bounds: {elapsed:?}"
@@ -1072,15 +1281,7 @@ mod tests {
         registry.shutdown().unwrap();
         assert!(registry.sessions.lock().is_empty());
         for pid in pids {
-            let status = Command::new("ps")
-                .args(["-p", &pid.to_string(), "-o", "stat="])
-                .output()
-                .unwrap();
-            let state = String::from_utf8_lossy(&status.stdout);
-            assert!(
-                state.trim().is_empty() || state.trim().starts_with('Z'),
-                "owned process still executes: {state}"
-            );
+            assert_process_stopped(pid);
         }
     }
 
