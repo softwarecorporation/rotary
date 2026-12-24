@@ -250,6 +250,9 @@ impl Agent {
         plan.retain(|_, c| c.from != c.to);
         if apply {
             let mut applied: Vec<(&Path, &Change)> = Vec::new();
+            if !plan.is_empty() {
+                self.tool_cache.invalidate_all();
+            }
             for (path, change) in &plan {
                 if let Err(error) = replace(&journal.root, path, &change.from, &change.to) {
                     let mut partial = false;
@@ -648,6 +651,28 @@ mod tests {
         for result in agent.execute_tools_sync(&calls, &ctx).await {
             assert!(!result.is_error, "{}", result.content);
         }
+    }
+
+    #[tokio::test]
+    async fn restoring_files_invalidates_cached_listings() {
+        let (_dir, mut agent) = setup();
+        write_turn(&mut agent, &[("created.txt", "text")]).await;
+        let ctx = Arc::new(agent.tool_context());
+        let call = crate::agent::ToolCall {
+            id: "list".into(),
+            name: "ls".into(),
+            arguments: r#"{"path":"."}"#.into(),
+        };
+        let listed = async |agent: &Agent| {
+            let (_, result) = agent.execute_single_tool(&call, &ctx).await;
+            assert!(!result.is_error, "{}", result.content);
+            result.content.contains("created.txt")
+        };
+        assert!(listed(&agent).await);
+        agent.undo(1).unwrap();
+        assert!(!listed(&agent).await);
+        agent.redo(1).unwrap();
+        assert!(listed(&agent).await);
     }
 
     #[tokio::test]
