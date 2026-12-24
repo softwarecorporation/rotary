@@ -648,6 +648,7 @@ pub struct Agent {
     pub personality: Option<crate::personality::Personality>,
     turn_cancellation: CancellationHandle,
     steering: SteeringHandle,
+    steering_observer: Option<Box<dyn Fn(String) + Send + Sync>>,
     subagent_manager: crate::subagent::SubagentManager,
     subagent_parent_id: Option<String>,
     subagent_manager_attached: bool,
@@ -743,6 +744,7 @@ impl Agent {
             personality: None,
             turn_cancellation: CancellationHandle::new(),
             steering: SteeringHandle::default(),
+            steering_observer: None,
             subagent_manager: crate::subagent::SubagentManager::new(),
             subagent_parent_id: None,
             subagent_manager_attached: false,
@@ -1481,6 +1483,12 @@ impl Agent {
         self.steering.clone()
     }
 
+    /// Notify the host when sanitized steering enters a model request, even
+    /// if the provider fails before sending its first response event.
+    pub fn on_steering(&mut self, observer: impl Fn(String) + Send + Sync + 'static) {
+        self.steering_observer = Some(Box::new(observer));
+    }
+
     pub fn session_handle(&self) -> Arc<RwLock<crate::session::Session>> {
         Arc::clone(&self.session)
     }
@@ -1875,7 +1883,10 @@ impl Agent {
                             if attempts == 0 {
                                 if iteration > 0 {
                                     for text in self.steering.take_pending() {
-                                        self.record_message(Message::user(text));
+                                        self.record_message(Message::user(text.clone()));
+                                        if let Some(observer) = &self.steering_observer {
+                                            observer(text);
+                                        }
                                     }
                                 }
                                 messages = self.request_messages_with_todo_state();
