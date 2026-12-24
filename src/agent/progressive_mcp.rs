@@ -1,5 +1,5 @@
 //! Session-local schema selection. The shared registry remains authoritative.
-use super::{mode, Agent, Profile, RwLock, ToolCall, ToolRegistry, ToolResult};
+use super::{mode, Agent, RwLock, ToolCall, ToolRegistry, ToolResult};
 use crate::permissions::{authorize, Decision};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -8,10 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const NAME: &str = "mcp__discover";
 const PAGE: usize = 20;
-
-fn in_scope(profile: Option<&Profile>, extra: &[String], name: &str) -> bool {
-    profile.is_none_or(|p| mode::tool_allowed_with_extra(p, extra, name))
-}
 
 #[derive(Default)]
 pub(super) struct Discovery {
@@ -49,7 +45,8 @@ impl Agent {
         };
         // Hosts can own the dispatch hook and set only the public scope.
         let profile = mode::profile(self.scope);
-        let allowed = |name: &str| in_scope(Some(&profile), &self.extra_allowed_tools, name);
+        let allowed =
+            |name: &str| mode::tool_allowed_with_extra(&profile, &self.extra_allowed_tools, name);
         // Policy can rule out discovery, but only scope limits MCP metadata.
         if self.tools.contains(NAME)
             || discovery.vetoed.load(Ordering::Relaxed)
@@ -112,17 +109,25 @@ impl Discovery {
     pub(super) fn run(
         &self,
         tools: &ToolRegistry,
-        profile: Option<&Profile>,
+        scope: mode::Scope,
         extra: &[String],
         call: &ToolCall,
     ) -> ToolResult {
+        let profile = mode::profile(scope);
+        if !mode::tool_allowed_with_extra(&profile, extra, NAME) {
+            return ToolResult::err(
+                &call.id,
+                format!("tool not in scope {}: {NAME}", scope.name()),
+            );
+        }
         let Ok(request) = serde_json::from_str::<Request>(&call.arguments) else {
             return ToolResult::err(
                 &call.id,
                 "Expected query and optional offset, or load with exact MCP names",
             );
         };
-        let eligible = |name: &str| qualified(name) && in_scope(profile, extra, name);
+        let eligible =
+            |name: &str| qualified(name) && mode::tool_allowed_with_extra(&profile, extra, name);
         if let Some(names) = request.load {
             let invalid = || {
                 ToolResult::err(
@@ -300,6 +305,32 @@ mod tests {
         let requests = recorder.requests.lock();
         assert_eq!(names(&requests[0].0), ["read", "write"]);
         assert!(requests[1].1.contains("not in scope"));
+    }
+
+    #[tokio::test]
+    async fn host_managed_plan_limits_discovery_on_both_dispatch_paths() {
+        let (mut agent, _) = setup(vec![]);
+        agent.scope = Scope::Plan;
+        agent.allow_extra_tools([NAME, TARGET]);
+        agent.set_progressive_mcp(true);
+        let ctx = Arc::new(agent.tool_context());
+        let discover = |args: Value| ToolCall {
+            id: "discover".into(),
+            name: NAME.into(),
+            arguments: args.to_string(),
+        };
+        let results = agent.execute_tools_sync(&[discover(json!({}))], &ctx).await;
+        let search: Value = serde_json::from_str(&results[0].content).unwrap();
+        assert_eq!(
+            search["tools"],
+            json!([{"name":TARGET,"description":"Resolve incidents"}])
+        );
+
+        let forbidden = discover(json!({"load":["mcp__docs__item000"]}));
+        assert!(agent.execute_single_tool(&forbidden, &ctx).await.1.is_error);
+        let allowed = discover(json!({"load":[TARGET]}));
+        assert!(!agent.execute_single_tool(&allowed, &ctx).await.1.is_error);
+        assert!(names(&agent.model_tool_definitions()).contains(&TARGET));
     }
 
     #[tokio::test]

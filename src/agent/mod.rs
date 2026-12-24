@@ -2463,6 +2463,7 @@ impl Agent {
                 let tools = Arc::clone(&self.tools);
                 let policy = self.policy.clone();
                 let scope_profile = self.scope_profile.clone();
+                let discovery_scope = self.scope;
                 let approver = self.approver.clone();
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
@@ -2486,6 +2487,7 @@ impl Agent {
                         &ctx,
                         &extra_allowed_tools,
                         discovery.as_deref(),
+                        discovery_scope,
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2653,6 +2655,7 @@ impl Agent {
             ctx,
             &self.extra_allowed_tools,
             self.progressive_mcp.as_deref(),
+            self.scope,
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
@@ -2721,6 +2724,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
         discovery: Option<&progressive_mcp::Discovery>,
+        discovery_scope: Scope,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2784,7 +2788,8 @@ impl Agent {
                 if let Some(discovery) = discovery.filter(|_| {
                     resolved_name == progressive_mcp::NAME && !tools.contains(progressive_mcp::NAME)
                 }) {
-                    let mut result = discovery.run(tools, scope_profile, extra_allowed_tools, call);
+                    let mut result =
+                        discovery.run(tools, discovery_scope, extra_allowed_tools, call);
                     result.content = crate::secrets::Redactor::new().redact(&result.content);
                     return result;
                 }
