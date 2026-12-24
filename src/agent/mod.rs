@@ -5,7 +5,7 @@
 //! grok-build (moka cache, dashmap registry, parking_lot), and pi_agent_rust
 //! (stable event ordering, bounded tool recursion).
 
-mod feedback;
+pub(crate) mod feedback;
 mod pipeline;
 mod tool_types;
 mod turn;
@@ -2443,12 +2443,19 @@ impl Agent {
                     results[idx] = Some(result);
                     continue;
                 }
-                let mut ctx = Arc::clone(ctx);
-                let capture = self.feedback.as_ref().filter(|_| !hedgeable[idx]).map(|_| {
-                    let slot = feedback::CaptureSlot::default();
-                    Arc::make_mut(&mut ctx).feedback = Some(slot.clone());
-                    slot
-                });
+                let ctx = Arc::clone(ctx);
+                let capture = if self.feedback.is_some() {
+                    // A failed or cancelled process may still have changed the workspace.
+                    match self.tools.effect_of(normalize_tool_name(&call.name)) {
+                        ToolEffect::Process => self.invalidate_verification("process"),
+                        ToolEffect::Write => self.invalidate_verification("edit"),
+                        _ => (),
+                    }
+                    (!hedgeable[idx]).then(feedback::CaptureSlot::default)
+                } else {
+                    None
+                };
+                let dispatch_capture = capture.clone();
                 #[cfg(feature = "script")]
                 let (ctx, script_dispatch) = if normalize_tool_name(&call.name) == "script" {
                     let lease = self.exec.reserve_script_for(Some(&self.script_run_id));
@@ -2485,6 +2492,7 @@ impl Agent {
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
+                        dispatch_capture,
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2663,6 +2671,7 @@ impl Agent {
             &call,
             ctx,
             &self.extra_allowed_tools,
+            None,
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
@@ -2730,6 +2739,7 @@ impl Agent {
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
+        capture: Option<feedback::CaptureSlot>,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2812,7 +2822,12 @@ impl Agent {
                     // dispatches the bounded declarative plan below.
                     ToolResult::ok(&call.id, "")
                 } else {
-                    match tools.execute(&resolved_name, ctx, &call.arguments).await {
+                    let dispatch = tools.execute(&resolved_name, ctx, &call.arguments);
+                    let output = match capture {
+                        Some(slot) => feedback::CAPTURE.scope(slot, dispatch).await,
+                        None => dispatch.await,
+                    };
+                    match output {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }

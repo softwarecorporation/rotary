@@ -128,7 +128,6 @@ impl ToolResult {
 #[derive(Clone)]
 pub struct ToolContext {
     pub workspace_root: std::path::PathBuf,
-    pub(crate) feedback: Option<super::feedback::CaptureSlot>,
     pub cancellation: CancellationToken,
     /// Trusted isolated Lua helper; absent uses the packaged executable sibling.
     pub script_worker: Option<std::path::PathBuf>,
@@ -203,7 +202,6 @@ impl ToolContext {
     pub fn new(workspace_root: impl Into<std::path::PathBuf>) -> Self {
         Self {
             workspace_root: workspace_root.into(),
-            feedback: None,
             cancellation: CancellationToken::new(false),
             script_worker: None,
             #[cfg(feature = "script")]

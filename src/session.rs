@@ -116,6 +116,9 @@ pub struct Session {
     /// Model-retrievable payload metadata. Payload files remain session-scoped.
     #[serde(default)]
     pub artifacts: Vec<ContextArtifact>,
+    /// Engine-authored historical evidence. Freshness is never serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verification: Option<std::sync::Arc<crate::agent::feedback::Summary>>,
     next_id: u64,
 }
 
@@ -128,6 +131,7 @@ impl Session {
             todos: TodoState::default(),
             projections: Vec::new(),
             artifacts: Vec::new(),
+            verification: None,
             next_id: 1,
         }
     }
@@ -165,14 +169,12 @@ impl Session {
         self.entries.clear();
         self.projections.clear();
         self.artifacts.clear();
+        self.verification = None;
         self.next_id = 1;
     }
 
     pub fn replace_messages(&mut self, messages: &[Message]) {
-        self.entries.clear();
-        self.projections.clear();
-        self.artifacts.clear();
-        self.next_id = 1;
+        self.clear();
         for message in messages {
             self.append_message(message);
         }
@@ -330,6 +332,12 @@ impl Session {
             &serde_json::json!({"type": "session_todos", "todos": self.todos}).to_string(),
         );
         content.push('\n');
+        if let Some(summary) = &self.verification {
+            content.push_str(
+                &serde_json::json!({"type":"session_verification", "summary":summary}).to_string(),
+            );
+            content.push('\n');
+        }
         for projection in &self.projections {
             content.push_str(
                 &serde_json::json!({
@@ -450,6 +458,9 @@ impl Session {
                 } else {
                     false
                 }
+            } else if integrity_verified && value["type"] == "session_verification" {
+                session.verification = serde_json::from_value(value["summary"].clone()).ok();
+                session.verification.is_some()
             } else if value.get("type").and_then(|value| value.as_str()) == Some("projection") {
                 if let Ok(projection) = serde_json::from_value::<SessionProjection>(value) {
                     let previous = session.projections.len();
