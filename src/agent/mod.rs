@@ -1480,15 +1480,7 @@ impl Agent {
     fn request_messages(&self) -> Vec<Message> {
         let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        let mut config = self.compaction_config();
-        if self.fold_tool_results {
-            let system = self
-                .system_prompt
-                .as_deref()
-                .map_or(0, crate::compaction::estimate_tokens);
-            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
-            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
-        }
+        let config = self.compaction_config();
         if tokens >= config.trigger_threshold {
             project_compact(&msgs, &config).messages
         } else {
@@ -1724,14 +1716,23 @@ impl Agent {
     }
 
     fn compaction_config(&self) -> CompactionConfig {
-        if self.auto_compact_after == 0 {
+        let mut config = if self.auto_compact_after == 0 {
             let context_window = self.context_window();
             let reserve = context_window / 10;
             CompactionConfig::new(context_window, reserve, reserve)
         } else {
             let reserve = (self.auto_compact_after / 4).max(32);
             CompactionConfig::new(self.auto_compact_after + reserve, reserve, reserve)
+        };
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
         }
+        config
     }
 
     /// Run a prompt through the agent loop.
@@ -4673,6 +4674,25 @@ mod tests {
         agent.append_message(latest.clone());
         assert_eq!(estimate_messages(&agent.projected_history()), 200);
         assert_eq!(agent.request_messages(), [latest]);
+    }
+
+    #[test]
+    fn compaction_reserves_both_host_and_session_system_tokens() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("h".repeat(2_700));
+        let prefix = Message::system("s".repeat(92));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(prefix.clone());
+        agent.append_message(Message::assistant("a".repeat(149)));
+        agent.append_message(latest.clone());
+        let history = agent.projected_history();
+        assert_eq!(estimate_messages(&history), 123);
+        assert_eq!(agent.request_messages(), [prefix, latest]);
+        let result = crate::compaction::compact_messages(&history, &agent.compaction_config());
+        assert_eq!(result.removed_count, 1);
+        assert_eq!(result.remaining_tokens, 63);
     }
 
     #[test]
