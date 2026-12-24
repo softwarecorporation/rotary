@@ -201,7 +201,8 @@ fn classify(command: &str) -> Option<Kind> {
                 | "--clear-cache"
         ) || matches!(
             (program, flag),
-            ("vitest", "list" | "bench" | "init" | "--mergeReports")
+            ("npm" | "pnpm" | "yarn" | "bun", "--if-present")
+                | ("vitest", "list" | "bench" | "init" | "--mergeReports")
                 | ("go", "-c" | "-n" | "-list" | "-test.list" | "-help" | "-i")
                 | ("jest" | "vitest", "-v")
         )
@@ -520,6 +521,10 @@ mod tests {
             "pytest --co",
             "jest --listTests",
             "npm test -- --showConfig",
+            "npm run build --if-present",
+            "npm test --if-present=true",
+            "pnpm run typecheck '--if-present'",
+            "bun run test --if-present",
             "vitest list",
             "go test -c",
             "go test -list=.",
@@ -539,10 +544,12 @@ mod tests {
         for command in [
             "cargo test --no-fail-fast",
             "go test -count=1",
+            "npm run test",
             "vitest run",
         ] {
             assert!(matches!(classify(command), Some(Kind::Test)), "{command}");
         }
+        assert!(matches!(classify("npm run build"), Some(Kind::Build)));
     }
 
     #[test]
@@ -605,6 +612,23 @@ mod tests {
                 .clone()
         };
         assert!(overlay(&runner).contains("\"fresh\""));
+        let npm = root.path().join("npm");
+        std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let skipped = runner
+            .execute_tools_sync(
+                &[call(
+                    "optional",
+                    "bash",
+                    json!({"command":"PATH=. npm run build --if-present"}),
+                )],
+                &ctx,
+                None,
+            )
+            .await;
+        assert!(!skipped[0].is_error && !skipped[0].content.contains(MARKER));
+        assert!(overlay(&runner).contains("\"stale\""));
+        assert!(overlay(&runner).contains("\"exit_code\":101"));
         let make = root.path().join("make");
         std::fs::write(&make, "#!/bin/sh\necho false\n").unwrap();
         std::fs::set_permissions(&make, std::fs::Permissions::from_mode(0o755)).unwrap();

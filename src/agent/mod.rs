@@ -1989,6 +1989,9 @@ impl Agent {
                                     Some(reads) => reads.stale_warning().await,
                                     None => None,
                                 };
+                                if warning.is_some() {
+                                    self.invalidate_verification("external edit");
+                                }
                                 if iteration > 0 {
                                     for text in self.steering.take_pending() {
                                         self.record_message(Message::user(text.clone()));
@@ -6338,6 +6341,56 @@ mod tests {
                 Ok(crate::provider::StreamEvent::Done),
             ])))
         }
+    }
+
+    #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn external_edit_marks_verification_stale_in_the_warning_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a");
+        std::fs::write(&file, "old").unwrap();
+        let cargo = root.path().join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut agent = Agent::new();
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        agent.set_policy(Policy::full_access());
+        agent.set_workspace_root(root.path());
+        agent.set_read_tracking_enabled(true);
+        agent.set_feedback_enabled(true);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        agent.set_provider(Arc::new(TextThenDoneProvider {
+            calls: Default::default(),
+            seen: seen.clone(),
+        }));
+        let ctx = Arc::new(agent.tool_context());
+        for (name, args) in [
+            ("read", r#"{"path":"a"}"#),
+            ("bash", r#"{"command":"PATH=. cargo check"}"#),
+        ] {
+            let call = ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments: args.into(),
+            };
+            assert!(!agent.execute_tools_sync(&[call], &ctx, None).await[0].is_error);
+        }
+        assert!(agent
+            .request_messages_with_todo_state()
+            .iter()
+            .any(|m| m.content.contains(r#""freshness":"fresh""#)));
+        std::fs::write(file, "new").unwrap();
+        agent.prompt("continue").await.unwrap();
+        let requests = seen.lock();
+        assert!(requests[0]
+            .iter()
+            .any(|m| m.contains("previously read files changed")));
+        assert!(requests[0]
+            .iter()
+            .any(|m| m.contains(r#""freshness":"stale""#)));
     }
 
     #[cfg(feature = "providers")]
