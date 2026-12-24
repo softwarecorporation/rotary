@@ -106,7 +106,7 @@ pub(crate) fn exec_apply_patch(ctx: Arc<ToolContext>, args: String) -> ToolFutur
         match apply_unified_diff(&source, diff) {
             Ok(next) => match std::fs::write(&full, next) {
                 Ok(()) => {
-                    if let Some(reads) = &ctx.reads {
+                    if let Some(reads) = crate::agent::reads::current() {
                         reads.forget(&full);
                     }
                     if let Some(buf) = &ctx.patch_hunks {

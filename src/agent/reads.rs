@@ -4,6 +4,16 @@ use crate::snapshot::digest_bytes;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+// Scope each dispatch independently, including nested agents with tracking off.
+tokio::task_local! {
+    pub(super) static ACTIVE: Option<Arc<ReadTracker>>;
+}
+
+pub(crate) fn current() -> Option<Arc<ReadTracker>> {
+    ACTIVE.try_with(Clone::clone).ok().flatten()
+}
 
 #[derive(Default)]
 pub(crate) struct ReadTracker(Mutex<BTreeMap<PathBuf, Observation>>);
@@ -192,6 +202,39 @@ mod tests {
             .execute_single_tool(&call, &Arc::new(agent.tool_context()))
             .await
             .1
+    }
+
+    #[tokio::test]
+    async fn spawned_agent_dispatch_tracks_reads_without_modifying_tool_context() {
+        let (dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        let ctx = Arc::new(crate::agent::ToolContext::new(dir.path()));
+        let call = |name: &str, args: &str| ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        let results = agent
+            .execute_tools_sync(
+                &[
+                    call("write", WRITE),
+                    call("read", READ),
+                    call("read", READ),
+                    call("write", WRITE),
+                ],
+                &ctx,
+            )
+            .await;
+        assert!(results[0].is_error);
+        assert!(results[1..3].iter().any(|r| r.content.contains("one")));
+        assert!(results[1..3]
+            .iter()
+            .any(|r| r.content.contains("Unchanged")));
+        assert!(!results[3].is_error);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a")).unwrap(),
+            "replacement"
+        );
     }
 
     #[tokio::test]

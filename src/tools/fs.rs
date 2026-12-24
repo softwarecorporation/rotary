@@ -1,5 +1,5 @@
 use super::common::{parse_num_field, parse_str_field, resolve_path};
-use crate::agent::reads::ReadRange;
+use crate::agent::reads::{self, ReadRange};
 use crate::agent::{ToolContext, ToolFuture, ToolResult};
 use std::sync::Arc;
 use tracing::debug;
@@ -62,7 +62,7 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
                         sight.remember(&path, tagged.tag.clone(), tagged.visible.clone());
                     }
                     let mut output = tagged.text;
-                    if let Some(reads) = &ctx.reads {
+                    if let Some(reads) = reads::current() {
                         reads.observe(
                             &full,
                             &content,
@@ -84,7 +84,7 @@ pub(crate) fn exec_read(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
                 if out.is_empty() {
                     out = "(empty file)".to_string();
                 }
-                if let Some(reads) = &ctx.reads {
+                if let Some(reads) = reads::current() {
                     reads.observe(
                         &full,
                         &content,
@@ -135,13 +135,14 @@ pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         if let Some(store) = &ctx.snapshots {
             store.write().snapshot_file(&full);
         }
-        let result = match &ctx.reads {
+        let tracker = reads::current();
+        let result = match &tracker {
             Some(reads) => reads.write(&full, &content).await,
             None => tokio::fs::write(&full, &content).await,
         };
         match result {
             Ok(_) => {
-                if let Some(reads) = &ctx.reads {
+                if let Some(reads) = tracker {
                     reads.forget(&full);
                 }
                 debug!("wrote {} bytes to {}", content.len(), full.display());
@@ -203,7 +204,7 @@ pub(crate) fn exec_edit(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         let new_content = content.replacen(&old_string, &new_string, 1);
         match tokio::fs::write(&full, &new_content).await {
             Ok(_) => {
-                if let Some(reads) = &ctx.reads {
+                if let Some(reads) = reads::current() {
                     reads.forget(&full);
                 }
                 ToolResult::ok("edit", format!("edited {path}"))
@@ -269,7 +270,7 @@ pub(crate) fn exec_hashline_edit(ctx: Arc<ToolContext>, args: String) -> ToolFut
                 }
                 match tokio::fs::write(&full, &next).await {
                     Ok(_) => {
-                        if let Some(reads) = &ctx.reads {
+                        if let Some(reads) = reads::current() {
                             reads.forget(&full);
                         }
                         ctx.hashline_sight.write().forget(&path);

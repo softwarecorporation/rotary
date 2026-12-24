@@ -125,6 +125,15 @@ impl ToolResult {
 }
 
 /// Context passed to tool execution — provides workspace root, cancellation, etc.
+///
+/// ```
+/// # #[cfg(not(feature = "script"))]
+/// # {
+/// use rx4::agent::ToolContext;
+/// let ctx = ToolContext { actor_id: "worker".into(), ..ToolContext::new(".") };
+/// assert_eq!(ctx.actor_id, "worker");
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct ToolContext {
     pub workspace_root: std::path::PathBuf,
@@ -168,7 +177,6 @@ pub struct ToolContext {
     pub lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Last hashline read per path. `hashline_edit` fail-closes without a match.
     pub hashline_sight: Arc<parking_lot::RwLock<crate::hashline::HashlineSight>>,
-    pub(crate) reads: Option<Arc<super::reads::ReadTracker>>,
     pub snapshots: Option<Arc<parking_lot::RwLock<crate::snapshot::SnapshotStore>>>,
     pub versions: Option<Arc<parking_lot::RwLock<crate::snapshot::FileVersionGuard>>>,
     pub hunk_log: Option<Arc<parking_lot::RwLock<crate::hashline::HunkLog>>>,
@@ -228,7 +236,6 @@ impl ToolContext {
             hashline_sight: Arc::new(parking_lot::RwLock::new(
                 crate::hashline::HashlineSight::new(),
             )),
-            reads: None,
             snapshots: None,
             versions: None,
             hunk_log: None,

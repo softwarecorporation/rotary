@@ -2482,6 +2482,7 @@ impl Agent {
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
                 let tool_cache = self.tool_cache.clone();
+                let reads = self.reads.clone();
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
@@ -2496,6 +2497,7 @@ impl Agent {
                         approver.clone(),
                         async_approver.as_deref(),
                         &tool_cache,
+                        reads,
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
@@ -2662,6 +2664,7 @@ impl Agent {
             self.approver.clone(),
             self.async_approver.as_deref(),
             &self.tool_cache,
+            self.reads.clone(),
             &call,
             ctx,
             &self.extra_allowed_tools,
@@ -2729,6 +2732,7 @@ impl Agent {
         approver: Option<Arc<dyn Approver>>,
         async_approver: Option<&dyn AsyncApprover>,
         tool_cache: &Cache<String, ToolResult>,
+        reads: Option<Arc<reads::ReadTracker>>,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
@@ -2800,7 +2804,7 @@ impl Agent {
                     call.arguments
                 );
                 // Tracked reads must observe disk and refresh hashline visibility.
-                let tracked_read = ctx.reads.is_some() && resolved_name == "read";
+                let tracked_read = reads.is_some() && resolved_name == "read";
                 if effect == ToolEffect::Read && !tracked_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);
@@ -2816,7 +2820,8 @@ impl Agent {
                     // dispatches the bounded declarative plan below.
                     ToolResult::ok(&call.id, "")
                 } else {
-                    match tools.execute(&resolved_name, ctx, &call.arguments).await {
+                    let execution = tools.execute(&resolved_name, ctx, &call.arguments);
+                    match reads::ACTIVE.scope(reads, execution).await {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }
@@ -2913,7 +2918,6 @@ impl Agent {
         tool_ctx.os_sandbox_required = self.policy.enable_os_sandbox && self.os_sandbox.is_none();
         tool_ctx.cancellation = self.turn_cancellation.reset();
         tool_ctx.hashline_sight = Arc::clone(&self.hashline_sight);
-        tool_ctx.reads = self.reads.clone();
         tool_ctx.snapshots = self.file_snapshots.clone();
         tool_ctx.versions = self.file_versions.clone();
         tool_ctx.hunk_log = Some(Arc::clone(&self.hunk_log));
