@@ -372,7 +372,7 @@ type SettlementUnknownCallback = Arc<dyn Fn() + Send + Sync>;
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
 
 /// Process cleanup observation shared by an Agent and its worker handle.
-/// An error means settlement is unknown. Retry is explicit and never re-signals a group.
+/// An error means settlement is unknown. Explicit retries never repeat a signal attempt.
 #[derive(Default)]
 pub struct ProcessSettlementControl {
     error: Mutex<Option<String>>,
@@ -480,15 +480,19 @@ impl OwnedProcessGroup {
         {
             let deadline = Instant::now() + Duration::from_secs(1);
             if !self.signalled {
-                // Reserve before attempting the signal: even an uncertain signal
-                // result must never cause a recycled PGID to be signalled later.
+                #[cfg(target_os = "linux")]
+                let group = owned_group(self.pid)?;
+                // Ownership refusal above precedes any signal and permits retry.
+                // Once signalling is attempted, even an uncertain result must
+                // never cause a recycled PGID to be signalled later.
                 self.signalled = true;
                 #[cfg(test)]
                 control
                     .signals
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 #[cfg(target_os = "linux")]
-                kill_owned_group(self.pid)?;
+                rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
+                    .map_err(|e| format!("process group signal failed: {e}"))?;
                 #[cfg(not(target_os = "linux"))]
                 let _ = bounded_control_command(
                     "/bin/kill",
@@ -518,8 +522,8 @@ impl OwnedProcessGroup {
 }
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-fn kill_owned_group(pid: u32) -> Result<(), String> {
-    use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
+fn owned_group(pid: u32) -> Result<rustix::process::Pid, String> {
+    use rustix::process::{self, Pid, WaitId, WaitIdOptions};
 
     // kill(-1, ...) is a broadcast. Never truncate, target our own group,
     // or release the direct child's PID while checking ownership.
@@ -536,8 +540,7 @@ fn kill_owned_group(pid: u32) -> Result<(), String> {
         WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
     )
     .map_err(|e| format!("process group ownership not confirmed: {e}"))?;
-    process::kill_process_group(group, Signal::KILL)
-        .map_err(|e| format!("process group signal failed: {e}"))
+    Ok(group)
 }
 
 #[cfg(unix)]
@@ -945,8 +948,47 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        kill_owned_group(child.id()).unwrap();
+        let group = owned_group(child.id()).unwrap();
+        rustix::process::kill_process_group(group, rustix::process::Signal::KILL).unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(9));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_signal_refusal_retains_ownership_and_explicit_retry_can_signal() {
+        let registry = Arc::new(ExecRegistry::new());
+        let process = registry.spawn("sleep", &["60".into()]).unwrap();
+        let control = registry.settlement_control();
+        {
+            let mut sessions = registry.sessions.lock();
+            let session = sessions.get_mut(&process.process_id).unwrap();
+            session.group.pid = std::process::id();
+        }
+        for _ in 0..2 {
+            assert!(registry.shutdown().is_err());
+            assert!(control.error().is_some());
+            assert_eq!(control.signal_count(), 0);
+            let mut sessions = registry.sessions.lock();
+            assert_eq!(sessions.len(), 1);
+            let session = sessions.get_mut(&process.process_id).unwrap();
+            assert!(!session.group.signalled);
+            assert!(session.child.try_wait().unwrap().is_none());
+        }
+        {
+            let mut sessions = registry.sessions.lock();
+            let session = sessions.get_mut(&process.process_id).unwrap();
+            session.group.pid = session.child.id();
+        }
+        registry.shutdown().unwrap();
+        assert_eq!(control.signal_count(), 1);
+        assert!(registry.sessions.lock().is_empty());
+        assert!(control.error().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn native_ownership_refuses_unowned_pid() {
+        assert!(owned_group(std::process::id()).is_err());
     }
 
     #[cfg(target_os = "linux")]
