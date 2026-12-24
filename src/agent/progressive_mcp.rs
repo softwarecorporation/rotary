@@ -3,7 +3,8 @@ use super::{mode, Agent, Profile, RwLock, ToolCall, ToolRegistry, ToolResult};
 use crate::permissions::{authorize, Decision};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const NAME: &str = "mcp__discover";
 const PAGE: usize = 20;
@@ -14,7 +15,8 @@ fn in_scope(profile: Option<&Profile>, extra: &[String], name: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Discovery {
-    loaded: RwLock<HashSet<String>>,
+    loaded: RwLock<HashMap<String, uuid::Uuid>>,
+    vetoed: AtomicBool,
 }
 
 fn qualified(name: &str) -> bool {
@@ -27,10 +29,12 @@ impl Agent {
     /// Defer `mcp__server__tool` schemas until selected via `mcp__discover`.
     /// Off by default. Clearing messages, replacing tools or disabling discovery
     /// forgets selections. A host registration under `mcp__discover` wins and
-    /// leaves the registry eager. If scope or policy excludes discovery, eligible
-    /// schemas stay eager. With a custom authorizer, all in-scope MCP schemas
-    /// stay eager. Loading is not a permission gate: known tools can
-    /// still be called directly, subject to the usual checks.
+    /// leaves the registry eager. If scope or policy excludes discovery, or a
+    /// hook vetoes it, eligible schemas stay eager. Clearing messages or replacing
+    /// the registry resets the veto. Custom authorizers must explicitly opt in
+    /// via `Authorizer::supports_progressive_mcp` or scoped schemas stay eager.
+    /// Search and load expose in-scope metadata, not execution rights: even a
+    /// policy-denied tool may appear. Every direct call still runs the usual gates.
     pub fn set_progressive_mcp(&mut self, enabled: bool) {
         if enabled {
             self.progressive_mcp.get_or_insert_with(Default::default);
@@ -50,21 +54,25 @@ impl Agent {
         let allowed =
             |name: &str| in_scope(self.scope_profile.as_ref(), &self.extra_allowed_tools, name);
         // A host authorizer replaces policy and must not be probed with invented calls.
-        if self.authorizer.is_some() {
+        if self
+            .authorizer
+            .as_ref()
+            .is_some_and(|auth| !auth.supports_progressive_mcp())
+        {
             return self
                 .tools
-                .filtered_definitions(|name| !qualified(name) || allowed(name));
+                .filtered_definitions(|name, _| !qualified(name) || allowed(name));
         }
         // Ask is not a denial: the host can approve the real call.
         let eligible = |name: &str| authorize(&self.policy, name, "{}", None) != Decision::Deny;
-        if !allowed(NAME) || !eligible(NAME) {
-            return self.tools.filtered_definitions(|name| {
+        if discovery.vetoed.load(Ordering::Relaxed) || !allowed(NAME) || !eligible(NAME) {
+            return self.tools.filtered_definitions(|name, _| {
                 !qualified(name) || (allowed(name) && eligible(name))
             });
         }
         let mut count = 0;
         let loaded = discovery.loaded.read();
-        let mut definitions = self.tools.filtered_definitions(|name| {
+        let mut definitions = self.tools.filtered_definitions(|name, id| {
             if !qualified(name) {
                 return true;
             }
@@ -72,7 +80,7 @@ impl Agent {
                 return false;
             }
             count += 1;
-            loaded.contains(name)
+            loaded.get(name) == Some(&id)
         });
         if count > 0 {
             let pos = definitions.partition_point(|d| d["name"].as_str().is_some_and(|n| n < NAME));
@@ -98,8 +106,13 @@ struct Request {
 }
 
 impl Discovery {
+    pub(super) fn record_veto(&self) {
+        self.vetoed.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn clear(&self) {
         self.loaded.write().clear();
+        self.vetoed.store(false, Ordering::Relaxed);
     }
 
     pub(super) fn run(
@@ -117,15 +130,23 @@ impl Discovery {
         };
         let eligible = |name: &str| qualified(name) && in_scope(profile, extra, name);
         if let Some(names) = request.load {
-            if !(1..=PAGE).contains(&names.len())
-                || names.iter().any(|n| !eligible(n) || !tools.contains(n))
-            {
-                return ToolResult::err(
+            let invalid = || {
+                ToolResult::err(
                     &call.id,
                     "Expected 1–20 registered, in-scope MCP tool names",
-                );
+                )
+            };
+            if !(1..=PAGE).contains(&names.len()) || !names.iter().all(|name| eligible(name)) {
+                return invalid();
             }
-            self.loaded.write().extend(names);
+            let Some(selections) = names
+                .into_iter()
+                .map(|name| tools.registration_id(&name).map(|id| (name, id)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return invalid();
+            };
+            self.loaded.write().extend(selections);
             return ToolResult::ok(
                 &call.id,
                 "Schemas loaded. Call the selected tools directly.",
@@ -365,6 +386,9 @@ mod tests {
             ("mcp__docs__item000", json!({})),
         ]);
         agent.set_progressive_mcp(true);
+        agent.set_scope(Scope::Plan);
+        agent.allow_extra_tools([NAME, TARGET, "mcp__docs__item000"]);
+        agent.set_policy(Policy::full_access());
         let hooks = HookRegistry::new();
         hooks.add(|event| match event {
             HookEvent::BeforeTool { tool } if tool.name != TARGET => HookDecision::Deny {
@@ -374,18 +398,26 @@ mod tests {
         });
         agent.set_hooks(hooks);
         agent.prompt("check ticket").await.unwrap();
+        agent.clear_messages();
+        agent.prompt("again").await.unwrap();
         let requests = recorder.requests.lock();
         assert_eq!(names(&requests[0].0), [NAME, "read", "write"]);
         assert!(requests[1].1.contains("hook veto"));
+        assert_eq!(
+            names(&requests[1].0),
+            ["mcp__docs__item000", TARGET, "read", "write"]
+        );
         assert!(requests[2].1.contains("executed"));
         assert!(requests[3].1.contains("hook veto"));
+        assert_eq!(requests[3].0, requests[1].0);
+        assert_eq!(requests[4].0, requests[0].0);
     }
 
     #[tokio::test]
-    async fn hooks_gate_loading_and_policy_gates_execution() {
+    async fn policy_denied_metadata_is_searchable_but_execution_is_denied() {
         let (mut agent, recorder) = setup(vec![
             (NAME, json!({"load":[TARGET, "read"]})),
-            (NAME, json!({"load":[TARGET, "mcp__docs__item000"]})),
+            (NAME, json!({"query":"incidents"})),
             (NAME, json!({"load":[TARGET]})),
             (TARGET, json!({})),
         ]);
@@ -393,20 +425,74 @@ mod tests {
         let mut policy = Policy::full_access();
         policy.denylist.push(TARGET.into());
         agent.set_policy(policy);
-        let hooks = HookRegistry::new();
-        hooks.add(|event| match event {
-            HookEvent::BeforeTool { tool } if tool.id == "call_1" => HookDecision::Deny {
-                reason: "hook veto".into(),
-            },
-            _ => HookDecision::Allow,
-        });
-        agent.set_hooks(hooks);
         agent.prompt("check").await.unwrap();
         let requests = recorder.requests.lock();
         assert_eq!(requests[0].0, requests[1].0);
         assert_eq!(requests[0].0, requests[2].0);
-        assert!(requests[2].1.contains("hook veto"));
+        assert!(requests[2].1.contains(TARGET));
         assert_eq!(names(&requests[3].0), [NAME, TARGET, "read", "write"]);
         assert!(requests[4].1.contains("denied by policy"));
+    }
+
+    #[tokio::test]
+    async fn replacing_a_registration_invalidates_only_its_selection() {
+        let other = "mcp__docs__item000";
+        let (mut agent, recorder) = setup(vec![(NAME, json!({"load":[TARGET, other]}))]);
+        agent.set_progressive_mcp(true);
+        agent.prompt("load").await.unwrap();
+        agent.tools.register(ToolDefinition::new_fn(
+            TARGET,
+            "Replacement",
+            "{}",
+            |_, _| Box::pin(async { ToolResult::ok("id", "replacement") }),
+        ));
+        agent.prompt("again").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(
+            names(&requests[1].0),
+            [NAME, other, TARGET, "read", "write"]
+        );
+        assert_eq!(names(&requests[2].0), [NAME, other, "read", "write"]);
+    }
+
+    #[tokio::test]
+    async fn policy_wrapper_can_opt_in_without_bypassing_approval() {
+        use crate::permissions::{AlwaysDeny, Approver, Authorizer, PolicyAuthorizer};
+
+        #[derive(Default)]
+        struct AskOnLookup(Mutex<Vec<String>>);
+        impl Authorizer for AskOnLookup {
+            fn supports_progressive_mcp(&self) -> bool {
+                true
+            }
+
+            fn authorize(
+                &self,
+                policy: &Policy,
+                tool: &str,
+                args: &str,
+                approver: Option<&dyn Approver>,
+                root: Option<&std::path::Path>,
+            ) -> Decision {
+                self.0.lock().push(tool.into());
+                match PolicyAuthorizer.authorize(policy, tool, args, approver, root) {
+                    Decision::Allow if tool == TARGET => Decision::Ask,
+                    decision => decision,
+                }
+            }
+        }
+
+        let (mut agent, recorder) =
+            setup(vec![(NAME, json!({"load":[TARGET]})), (TARGET, json!({}))]);
+        let gate = Arc::new(AskOnLookup::default());
+        agent.set_authorizer(gate.clone());
+        agent.set_approver(Arc::new(AlwaysDeny));
+        agent.set_progressive_mcp(true);
+        agent.prompt("check").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(*gate.0.lock(), [NAME, TARGET]);
+        assert_eq!(names(&requests[0].0), [NAME, "read", "write"]);
+        assert_eq!(names(&requests[1].0), [NAME, TARGET, "read", "write"]);
+        assert!(requests[2].1.contains("denied by policy"));
     }
 }

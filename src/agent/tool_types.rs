@@ -343,7 +343,8 @@ impl ToolDefinition {
 
 /// Concurrent tool registry using dashmap (grok pattern).
 pub struct ToolRegistry {
-    tools: dashmap::DashMap<String, ToolDefinition>,
+    // Keep identity and schema in the same entry so a selection cannot race replacement.
+    tools: dashmap::DashMap<String, (ToolDefinition, uuid::Uuid)>,
     subagent_manager: parking_lot::RwLock<Option<crate::subagent::SubagentManager>>,
 }
 
@@ -366,7 +367,12 @@ impl ToolRegistry {
 
     pub fn register(&self, tool: ToolDefinition) {
         info!("registered tool: {}", tool.name);
-        self.tools.insert(tool.name.clone(), tool);
+        self.tools
+            .insert(tool.name.clone(), (tool, uuid::Uuid::new_v4()));
+    }
+
+    pub(super) fn registration_id(&self, name: &str) -> Option<uuid::Uuid> {
+        self.tools.get(name).map(|entry| entry.1)
     }
 
     pub fn count(&self) -> usize {
@@ -374,22 +380,23 @@ impl ToolRegistry {
     }
 
     pub(crate) fn remove(&self, name: &str) -> Option<ToolDefinition> {
-        self.tools.remove(name).map(|(_, tool)| tool)
+        self.tools.remove(name).map(|(_, (tool, _))| tool)
     }
 
     pub fn definitions(&self) -> Vec<serde_json::Value> {
-        self.filtered_definitions(|_| true)
+        self.filtered_definitions(|_, _| true)
     }
 
     pub(super) fn filtered_definitions(
         &self,
-        mut include: impl FnMut(&str) -> bool,
+        mut include: impl FnMut(&str, uuid::Uuid) -> bool,
     ) -> Vec<serde_json::Value> {
         let mut definitions: Vec<serde_json::Value> = self
             .tools
             .iter()
-            .filter(|t| include(&t.name))
-            .map(|t| {
+            .filter(|entry| include(entry.key(), entry.1))
+            .map(|entry| {
+                let t = &entry.0;
                 serde_json::json!({
                     "name": t.name,
                     "description": t.description,
@@ -424,7 +431,13 @@ impl ToolRegistry {
         arguments: &str,
     ) -> Option<ToolResult> {
         let entry = self.tools.get(name)?;
-        Some(entry.execute.call(ctx.clone(), arguments.to_string()).await)
+        Some(
+            entry
+                .0
+                .execute
+                .call(ctx.clone(), arguments.to_string())
+                .await,
+        )
     }
 
     /// Whether a tool is registered under this exact name.
@@ -433,13 +446,13 @@ impl ToolRegistry {
     }
 
     pub(super) fn description(&self, name: &str) -> Option<String> {
-        self.tools.get(name).map(|t| t.description.clone())
+        self.tools.get(name).map(|t| t.0.description.clone())
     }
 
     /// Get the effect class for a tool.
     /// Unknown tools default to Process (serial, no cache) — safer than Read.
     pub fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.tools.iter().map(|t| t.name.clone()).collect();
+        let mut names: Vec<String> = self.tools.iter().map(|t| t.key().clone()).collect();
         names.sort();
         names
     }
@@ -447,7 +460,7 @@ impl ToolRegistry {
     pub fn effect_of(&self, name: &str) -> ToolEffect {
         self.tools
             .get(name)
-            .map(|e| e.effect)
+            .map(|e| e.0.effect)
             .unwrap_or(ToolEffect::Process)
     }
 }
