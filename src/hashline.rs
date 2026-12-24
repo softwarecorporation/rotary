@@ -328,24 +328,11 @@ pub fn apply(
         return Err(HashlineError::Noop);
     }
     let (mut lines, ended_nl, eol) = split_keep(content);
-    // Elision is against the tagged snapshot. Bounds are checked per-op
-    // against the *current* buffer so CUT-then-PUT cannot panic.
-    for op in &ops {
-        match op {
-            Op::Put { start, end, .. } | Op::Cut { start, end } => {
-                check_visible(*start, *end, visible)?;
-            }
-            Op::Mv { start, end, dest } => {
-                check_visible(*start, *end, visible)?;
-                if !visible.allows(*dest) {
-                    return Err(HashlineError::ElidedLine { line: *dest });
-                }
-            }
-            Op::Rem => {}
-        }
-    }
+    // Visibility follows the current buffer. The trailing entry preserves
+    // whether the tagged snapshot allowed MV to the end-of-file position.
+    let mut known: Vec<bool> = (1..=lines.len() + 1).map(|n| visible.allows(n)).collect();
     for op in ops {
-        apply_op(&mut lines, op)?;
+        apply_op(&mut lines, &mut known, op)?;
     }
     let mut next = lines.join(eol);
     if (ended_nl || content.is_empty()) && !next.ends_with('\n') {
@@ -371,11 +358,9 @@ fn clamp_head_tail(head: usize, tail: usize, max_visible: Option<usize>) -> (usi
     (max - tail, tail)
 }
 
-fn check_visible(start: usize, end: usize, visible: &VisibleSet) -> Result<(), HashlineError> {
-    if start == 0 || end == 0 || start > end {
-        return Err(HashlineError::Parse(format!("bad range {start}-{end}")));
-    }
-    if !visible.allows_range(start, end) {
+fn check_visible(start: usize, end: usize, known: &[bool]) -> Result<(), HashlineError> {
+    check_current_range(start, end, known.len() - 1)?;
+    if !known[start - 1..end].iter().all(|seen| *seen) {
         return Err(HashlineError::ElidedLine { line: start });
     }
     Ok(())
@@ -393,7 +378,7 @@ fn check_current_range(start: usize, end: usize, len: usize) -> Result<(), Hashl
     Ok(())
 }
 
-fn apply_op(lines: &mut Vec<String>, op: Op) -> Result<(), HashlineError> {
+fn apply_op(lines: &mut Vec<String>, known: &mut Vec<bool>, op: Op) -> Result<(), HashlineError> {
     match op {
         Op::Rem => Ok(()),
         Op::Put {
@@ -401,19 +386,24 @@ fn apply_op(lines: &mut Vec<String>, op: Op) -> Result<(), HashlineError> {
             end,
             lines: repl,
         } => {
-            check_current_range(start, end, lines.len())?;
+            check_visible(start, end, known)?;
+            known.splice(start - 1..end, std::iter::repeat_n(true, repl.len()));
             lines.splice(start - 1..end, repl);
             Ok(())
         }
         Op::Cut { start, end } => {
-            check_current_range(start, end, lines.len())?;
+            check_visible(start, end, known)?;
+            known.drain(start - 1..end);
             lines.drain(start - 1..end);
             Ok(())
         }
         Op::Mv { start, end, dest } => {
-            check_current_range(start, end, lines.len())?;
+            check_visible(start, end, known)?;
             if dest == 0 || dest > lines.len() + 1 {
                 return Err(HashlineError::OutOfRange { line: dest });
+            }
+            if !known[dest - 1] {
+                return Err(HashlineError::ElidedLine { line: dest });
             }
             if dest >= start && dest <= end {
                 return Err(HashlineError::Ambiguous(
@@ -422,11 +412,14 @@ fn apply_op(lines: &mut Vec<String>, op: Op) -> Result<(), HashlineError> {
             }
             let block: Vec<String> = lines[start - 1..end].to_vec();
             let len = end - start + 1;
+            known.drain(start - 1..end);
             lines.drain(start - 1..end);
             let insert_at = if dest > end { dest - 1 - len } else { dest - 1 };
             if insert_at > lines.len() {
                 return Err(HashlineError::OutOfRange { line: dest });
             }
+            // Every source line was checked above, so the moved block is known.
+            known.splice(insert_at..insert_at, std::iter::repeat_n(true, len));
             for (i, line) in block.into_iter().enumerate() {
                 lines.insert(insert_at + i, line);
             }
@@ -874,6 +867,128 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "alpha\nDELTA\n");
+    }
+
+    #[test]
+    fn sequential_edits_reject_shifted_unseen_sources() {
+        let c = src();
+        for (prefix, target) in [
+            ("CUT 1", 2),
+            ("PUT 1:", 2),
+            ("PUT 1-2: replacement", 2),
+            ("MV 1 4", 2),
+            ("MV 4 1", 4),
+            ("PUT 1:\none\ntwo", 4),
+        ] {
+            for suffix in [
+                format!("PUT {target}: nope"),
+                format!("CUT {target}"),
+                format!("MV {target} 1"),
+                format!("PUT 1-{target}: nope"),
+            ] {
+                let script = format!("{prefix}\n{suffix}\n");
+                assert!(
+                    matches!(
+                        apply(
+                            c,
+                            &tag_for(c),
+                            &script,
+                            &VisibleSet::from_lines([1, 2, 4]),
+                            ModelFamily::Strict,
+                        ),
+                        Err(HashlineError::ElidedLine { .. })
+                    ),
+                    "script should reject the unseen gamma line: {script}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_edits_reject_shifted_unseen_move_destinations() {
+        let c = src();
+        for (prefix, target) in [
+            ("CUT 1", 2),
+            ("PUT 1-2: replacement", 2),
+            ("MV 1 4", 2),
+            ("MV 4 1", 4),
+            ("PUT 1:\none\ntwo", 4),
+        ] {
+            let script = format!("{prefix}\nMV 1 {target}\n");
+            assert_eq!(
+                apply(
+                    c,
+                    &tag_for(c),
+                    &script,
+                    &VisibleSet::from_lines([1, 2, 4]),
+                    ModelFamily::Strict,
+                ),
+                Err(HashlineError::ElidedLine { line: target }),
+                "script: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_edits_allow_shifted_visible_and_authored_lines() {
+        let c = src();
+        let cases = [
+            ("CUT 1\nPUT 3: DELTA\n", "beta\ngamma\nDELTA\n"),
+            (
+                "PUT 1-2: replacement\nPUT 3: DELTA\n",
+                "replacement\ngamma\nDELTA\n",
+            ),
+            (
+                "PUT 1:\none\ntwo\nthree\nPUT 3: THREE\n",
+                "one\ntwo\nTHREE\nbeta\ngamma\ndelta\n",
+            ),
+            ("MV 4 1\nPUT 1: DELTA\n", "DELTA\nalpha\nbeta\ngamma\n"),
+            ("MV 1 4\nPUT 3: ALPHA\n", "beta\ngamma\nALPHA\ndelta\n"),
+            ("CUT 1\nMV 3 1\n", "delta\nbeta\ngamma\n"),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(
+                apply(
+                    c,
+                    &tag_for(c),
+                    script,
+                    &VisibleSet::from_lines([1, 2, 4]),
+                    ModelFamily::Strict,
+                ),
+                Ok(expected.to_string()),
+                "script: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_edits_preserve_move_to_end() {
+        let c = src();
+        assert_eq!(
+            apply(
+                c,
+                &tag_for(c),
+                "CUT 2\nMV 1 4\nPUT 3: ALPHA\n",
+                &VisibleSet::all_lines(),
+                ModelFamily::Strict,
+            ),
+            Ok("gamma\ndelta\nALPHA\n".to_string())
+        );
+    }
+
+    #[test]
+    fn sequential_edits_do_not_expose_end_after_cutting_visible_tail() {
+        let c = src();
+        assert_eq!(
+            apply(
+                c,
+                &tag_for(c),
+                "CUT 4\nMV 1 4\n",
+                &VisibleSet::from_lines([1, 2, 4]),
+                ModelFamily::Strict,
+            ),
+            Err(HashlineError::ElidedLine { line: 4 })
+        );
     }
 
     #[test]
