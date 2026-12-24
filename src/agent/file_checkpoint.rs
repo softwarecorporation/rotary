@@ -365,14 +365,15 @@ impl ToolContext {
             requested
         };
         let relative = relative.strip_prefix(".").unwrap_or(relative);
-        if relative != path || !eligible(path) || !safe_text(next) {
+        if relative != path || !eligible(path) {
             return None;
         }
+        let record = safe_text(next);
         let mut lock = turn.pending.lock();
         let Some(changes) = lock.as_mut() else {
             return Some(Err(conflict(path)));
         };
-        if !git_visible(&turn.root.path, path) {
+        if (!record && !changes.contains_key(path)) || !git_visible(&turn.root.path, path) {
             return None;
         }
         let target = match Target::open(&turn.root, path) {
@@ -402,6 +403,11 @@ impl ToolContext {
             return Some(Ok(()));
         }
         Some(replace(&turn.root, path, &before, &after).map(|()| {
+            // Only a committed rewrite invalidates the earlier safe image.
+            if !record {
+                changes.remove(path);
+                return;
+            }
             changes
                 .entry(path.to_owned())
                 .or_insert(Change {
@@ -662,6 +668,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "original");
         assert_eq!(fs::read_to_string(&backups[1]).unwrap(), "modified");
         assert!(agent.take_file_checkpoint_backups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn excluded_rewrite_leaves_only_unrelated_files_undoable() {
+        let (dir, mut agent) = setup();
+        write_turn(
+            &mut agent,
+            &[("a", "safe"), ("b", "keep"), ("a", "token: example")],
+        )
+        .await;
+        assert_eq!(agent.undo(1).unwrap(), [Path::new("b")]);
+        assert!(!dir.path().join("b").exists());
+        assert_eq!(agent.redo(1).unwrap(), [Path::new("b")]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a")).unwrap(),
+            "token: example"
+        );
     }
 
     #[tokio::test]
