@@ -1804,6 +1804,9 @@ impl Agent {
             }
 
             if iteration > 0 {
+                ctx.cancellation
+                    .canceled()
+                    .map_err(|_| AgentError::Cancelled)?;
                 for text in self.steering.take_pending() {
                     self.record_message(Message::user(text));
                 }
@@ -4583,6 +4586,44 @@ mod tests {
                 )])))
             }
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_during_tool_preserves_pending_steering() {
+        let mut agent = Agent::new();
+        let cancellation = agent.cancellation_handle();
+        let registry = ToolRegistry::new();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "noop",
+                "noop",
+                "{}",
+                Box::new(move |_ctx, _args| {
+                    cancellation.cancel();
+                    Box::pin(async { ToolResult::ok("call_1", "ok") })
+                }),
+            )
+            .with_effect(ToolEffect::Read),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(SteeringProvider {
+            session: agent.session_handle(),
+            live: agent.messages_handle(),
+            steering: agent.steering_handle(),
+            calls: Default::default(),
+        }));
+
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(agent.steering_handle().take_pending(), ["after tools"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "after tools"));
     }
 
     #[cfg(feature = "providers")]
