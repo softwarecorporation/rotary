@@ -2774,27 +2774,12 @@ impl Agent {
                 ToolResult::approval_required(&call.id)
             }
             Decision::Allow => {
-                if let Some(discovery) =
-                    discovery.filter(|_| !tools.contains(progressive_mcp::NAME))
-                {
-                    if resolved_name == progressive_mcp::NAME {
-                        let mut result =
-                            discovery.run(tools, scope_profile, extra_allowed_tools, call);
-                        result.content = crate::secrets::Redactor::new().redact(&result.content);
-                        return result;
-                    }
-                    if discovery.deferred(&resolved_name)
-                        && progressive_mcp::in_scope(
-                            scope_profile,
-                            extra_allowed_tools,
-                            progressive_mcp::NAME,
-                        )
-                    {
-                        return ToolResult::err(
-                            &call.id,
-                            "Load this tool with mcp__discover first",
-                        );
-                    }
+                if let Some(discovery) = discovery.filter(|_| {
+                    resolved_name == progressive_mcp::NAME && !tools.contains(progressive_mcp::NAME)
+                }) {
+                    let mut result = discovery.run(tools, scope_profile, extra_allowed_tools, call);
+                    result.content = crate::secrets::Redactor::new().redact(&result.content);
+                    return result;
                 }
                 let effect = tools.effect_of(&resolved_name);
                 let cache_key = format!(

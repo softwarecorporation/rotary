@@ -1,5 +1,6 @@
 //! Session-local schema selection. The shared registry remains authoritative.
 use super::{mode, Agent, Profile, RwLock, ToolCall, ToolRegistry, ToolResult};
+use crate::permissions::{authorize, Decision};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -7,7 +8,7 @@ use std::collections::HashSet;
 pub(super) const NAME: &str = "mcp__discover";
 const PAGE: usize = 20;
 
-pub(super) fn in_scope(profile: Option<&Profile>, extra: &[String], name: &str) -> bool {
+fn in_scope(profile: Option<&Profile>, extra: &[String], name: &str) -> bool {
     profile.is_none_or(|p| mode::tool_allowed_with_extra(p, extra, name))
 }
 
@@ -26,7 +27,9 @@ impl Agent {
     /// Defer `mcp__server__tool` schemas until selected via `mcp__discover`.
     /// Off by default. Clearing messages, replacing tools or disabling discovery
     /// forgets selections. A host registration under `mcp__discover` wins and
-    /// leaves the registry eager. The discovery call uses normal tool gates.
+    /// leaves the registry eager. If scope or policy excludes discovery, eligible
+    /// schemas stay eager. Loading is not a permission gate: known tools can
+    /// still be called directly, subject to the usual checks.
     pub fn set_progressive_mcp(&mut self, enabled: bool) {
         if enabled {
             self.progressive_mcp.get_or_insert_with(Default::default);
@@ -45,7 +48,14 @@ impl Agent {
         };
         let allowed =
             |name: &str| in_scope(self.scope_profile.as_ref(), &self.extra_allowed_tools, name);
-        let can_discover = allowed(NAME);
+        // Never probe host hooks, authorizers or approvers with invented calls.
+        // Ask is not a denial: the host can approve the real call.
+        let eligible = |name: &str| authorize(&self.policy, name, "{}", None) != Decision::Deny;
+        if !allowed(NAME) || !eligible(NAME) {
+            return self.tools.filtered_definitions(|name| {
+                !qualified(name) || (allowed(name) && eligible(name))
+            });
+        }
         let mut count = 0;
         let loaded = discovery.loaded.read();
         let mut definitions = self.tools.filtered_definitions(|name| {
@@ -56,9 +66,9 @@ impl Agent {
                 return false;
             }
             count += 1;
-            !can_discover || loaded.contains(name)
+            loaded.contains(name)
         });
-        if count > 0 && can_discover {
+        if count > 0 {
             let pos = definitions.partition_point(|d| d["name"].as_str().is_some_and(|n| n < NAME));
             definitions.insert(pos, json!({
                 "name": NAME,
@@ -84,10 +94,6 @@ struct Request {
 impl Discovery {
     pub(super) fn clear(&self) {
         self.loaded.write().clear();
-    }
-
-    pub(super) fn deferred(&self, name: &str) -> bool {
-        qualified(name) && !self.loaded.read().contains(name)
     }
 
     pub(super) fn run(
@@ -286,6 +292,48 @@ mod tests {
         let requests = recorder.requests.lock();
         assert_eq!(names(&requests[0].0), [TARGET, "read", "write"]);
         assert!(requests[1].1.contains("executed"));
+    }
+
+    #[tokio::test]
+    async fn policy_excluding_discovery_keeps_allowed_tools_eager() {
+        let (mut agent, recorder) = setup(vec![
+            (NAME, json!({})),
+            (TARGET, json!({"ticket_id":"42"})),
+            ("mcp__docs__item000", json!({})),
+        ]);
+        agent.set_scope(Scope::Coding);
+        agent.policy.allowlist.push(TARGET.into());
+        agent.set_progressive_mcp(true);
+        agent.prompt("check ticket").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(names(&requests[0].0), [TARGET, "read", "write"]);
+        assert!(requests[1].1.contains("denied by policy"));
+        assert!(requests[2].1.contains("executed"));
+        assert!(requests[3].1.contains("denied by policy"));
+    }
+
+    #[tokio::test]
+    async fn discovery_hook_veto_does_not_block_known_calls_or_bypass_target_hooks() {
+        let (mut agent, recorder) = setup(vec![
+            (NAME, json!({})),
+            (TARGET, json!({"ticket_id":"42"})),
+            ("mcp__docs__item000", json!({})),
+        ]);
+        agent.set_progressive_mcp(true);
+        let hooks = HookRegistry::new();
+        hooks.add(|event| match event {
+            HookEvent::BeforeTool { tool } if tool.name != TARGET => HookDecision::Deny {
+                reason: "hook veto".into(),
+            },
+            _ => HookDecision::Allow,
+        });
+        agent.set_hooks(hooks);
+        agent.prompt("check ticket").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(names(&requests[0].0), [NAME, "read", "write"]);
+        assert!(requests[1].1.contains("hook veto"));
+        assert!(requests[2].1.contains("executed"));
+        assert!(requests[3].1.contains("hook veto"));
     }
 
     #[tokio::test]
