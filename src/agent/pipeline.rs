@@ -56,6 +56,7 @@ impl Agent {
         &self,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
+        destination: Option<&super::reads::ReadTracker>,
     ) -> ToolResult {
         let plan = match parse_plan(&call.arguments) {
             Ok(plan) => plan,
@@ -166,7 +167,7 @@ impl Agent {
 
         match selected_output(&plan.output, &completed) {
             Ok((output, visible)) => {
-                if let (Some(reads), Some(mut staged)) = (&self.reads, staged) {
+                if let (Some(reads), Some(mut staged)) = (destination, staged) {
                     for step in visible {
                         if let Some(read) = staged.remove(&format!("{}:{step}", call.id)) {
                             reads.publish(&read, &call.id, &output);

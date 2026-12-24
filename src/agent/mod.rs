@@ -375,6 +375,7 @@ impl Default for AsyncToolsConfig {
 /// One tool call that was backgrounded after outliving the sync window.
 struct BackgroundCall {
     call: ToolCall,
+    reads: Option<Arc<reads::ReadTracker>>,
     /// Result slot in the callset that hedged this call, while that callset
     /// has not returned to the model yet. `None` once the placeholder has
     /// been recorded as the call's tool message.
@@ -389,7 +390,11 @@ struct BackgroundCall {
 #[derive(Default)]
 struct BackgroundQueue {
     calls: Vec<BackgroundCall>,
+    // Key by result slot, not provider IDs (which may repeat).
+    inline_reads: std::collections::HashMap<usize, Arc<reads::ReadTracker>>,
 }
+
+type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
 
 impl Drop for BackgroundQueue {
     fn drop(&mut self) {
@@ -412,9 +417,19 @@ impl BackgroundQueue {
         self.calls.push(pending);
     }
 
+    fn stage_reads(
+        &mut self,
+        slot: usize,
+        live: &Arc<reads::ReadTracker>,
+    ) -> Arc<reads::ReadTracker> {
+        let stage = live.stage();
+        self.inline_reads.insert(slot, stage.clone());
+        stage
+    }
+
     /// Remove calls whose tasks already finished, returning their results.
     /// Tasks that died without sending (panic) become error results.
-    fn reap_finished(&mut self) -> Vec<(ToolCall, ToolResult)> {
+    fn reap_finished(&mut self) -> Vec<BackgroundResult> {
         let mut finished = Vec::new();
         let mut idx = 0;
         while idx < self.calls.len() {
@@ -422,7 +437,7 @@ impl BackgroundQueue {
                 Ok((call, result)) => {
                     let pending = self.calls.swap_remove(idx);
                     pending.handle.abort();
-                    finished.push((call, result));
+                    finished.push((call, result, pending.reads));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     let pending = self.calls.swap_remove(idx);
@@ -430,6 +445,7 @@ impl BackgroundQueue {
                     finished.push((
                         pending.call,
                         ToolResult::err(id, "background tool task failed"),
+                        None,
                     ));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
@@ -479,22 +495,25 @@ impl BackgroundQueue {
     /// are delivered as `<background_result>` messages instead of slots.
     fn close_open_slots(&mut self) {
         for pending in &mut self.calls {
-            pending.open_slot = None;
+            if let Some(slot) = pending.open_slot.take() {
+                pending.reads = self.inline_reads.remove(&slot);
+            }
         }
     }
 
     /// Wait for every pending call and return their results. Used when the
     /// turn completes so no call outlives it.
-    async fn drain_all(&mut self) -> Vec<(ToolCall, ToolResult)> {
+    async fn drain_all(&mut self) -> Vec<BackgroundResult> {
         let mut results = Vec::new();
         while let Some(mut pending) = self.calls.pop() {
             let outcome = pending.rx.recv().await;
             pending.handle.abort();
             match outcome {
-                Some((call, result)) => results.push((call, result)),
+                Some((call, result)) => results.push((call, result, pending.reads)),
                 None => results.push((
                     pending.call.clone(),
                     ToolResult::err(&pending.call.id, "background tool task failed"),
+                    None,
                 )),
             }
         }
@@ -1899,10 +1918,8 @@ impl Agent {
 
             // Deliver results from backgrounded calls that finished since the
             // last model round, so this round sees them.
-            for (call, result) in background.reap_finished() {
-                let mut result = result;
-                self.spill_tool_result(&ctx, &mut result);
-                self.deliver_background_result(&call, &result);
+            for result in background.reap_finished() {
+                self.deliver_background_result(&ctx, result);
             }
 
             let mut base_system =
@@ -2151,10 +2168,8 @@ impl Agent {
                 // deliver their results, and give the model one more round to
                 // react before actually completing.
                 if !background.is_empty() {
-                    for (call, result) in background.drain_all().await {
-                        let mut result = result;
-                        self.spill_tool_result(&ctx, &mut result);
-                        self.deliver_background_result(&call, &result);
+                    for result in background.drain_all().await {
+                        self.deliver_background_result(&ctx, result);
                     }
                     continue;
                 }
@@ -2352,13 +2367,11 @@ impl Agent {
                     self.emit(Event::TodoUpdated { todos: update });
                 }
             }
-            for result in &results {
-                #[cfg(feature = "zkr-memory")]
-                {
-                    tool_error_seen |= result.is_error;
-                }
-                self.record_message(Message::tool(&result.id, &result.content));
+            #[cfg(feature = "zkr-memory")]
+            {
+                tool_error_seen |= results.iter().any(|result| result.is_error);
             }
+            self.deliver_tool_results(&results, &mut background);
             if let Some(scope) = pending_scope.lock().take() {
                 self.set_scope(scope);
             }
@@ -2568,7 +2581,13 @@ impl Agent {
                 // every step observes its inputs' completed results.
                 if normalize_tool_name(&original.name) == "tool_pipeline" {
                     self.emit(Event::ToolExecutionStart(redact_tool_call(original)));
-                    let (call, result) = self.execute_single_tool(original, ctx).await;
+                    let destination = self
+                        .reads
+                        .as_ref()
+                        .map(|live| background.stage_reads(idx, live));
+                    let (call, result) = self
+                        .execute_single_tool_into(original, ctx, destination)
+                        .await;
                     if result.requires_approval() {
                         self.emit(Event::ApprovalRequired(
                             crate::permissions::ApprovalRequest::from_call(
@@ -2626,11 +2645,13 @@ impl Agent {
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
                 let tool_cache = self.tool_cache.clone();
-                // Pipeline reads are provisional. Writes still consult the live tracker.
-                let reads = match staged.as_deref_mut() {
-                    Some(steps) if normalize_tool_name(&call.name) == "read" => {
-                        Some(steps.entry(original.id.clone()).or_default().clone())
-                    }
+                // Writes only see prior deliveries. Pipeline steps have an
+                // additional selection boundary before the outer delivery.
+                let reads = match (&self.reads, normalize_tool_name(&call.name)) {
+                    (Some(live), "read") => Some(match staged.as_deref_mut() {
+                        Some(steps) => steps.entry(original.id.clone()).or_default().clone(),
+                        None => background.stage_reads(idx, live),
+                    }),
                     _ => self.reads.clone(),
                 };
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
@@ -2728,6 +2749,7 @@ impl Agent {
                         results[task.idx] = Some(placeholder);
                         background.push(BackgroundCall {
                             call: task.call,
+                            reads: None,
                             open_slot: Some(task.idx),
                             handle: task.handle,
                             rx: task.rx,
@@ -2776,27 +2798,60 @@ impl Agent {
         None
     }
 
+    fn deliver_tool_results(&self, results: &[ToolResult], background: &mut BackgroundQueue) {
+        for (slot, result) in results.iter().enumerate() {
+            self.record_message(Message::tool(&result.id, &result.content));
+            if let (Some(live), Some(stage)) = (&self.reads, background.inline_reads.remove(&slot))
+            {
+                if !result.is_error && result.spill.is_none() {
+                    live.publish(&stage, &result.id, &result.content);
+                }
+            }
+        }
+    }
+
     /// Record a finished background call's result and tell the model.
-    fn deliver_background_result(&self, call: &ToolCall, result: &ToolResult) {
+    fn deliver_background_result(
+        &self,
+        ctx: &ToolContext,
+        (call, mut result, stage): BackgroundResult,
+    ) {
+        self.spill_tool_result(ctx, &mut result);
         let tool = normalize_tool_name(&call.name).to_string();
         let status = if result.is_error { "error" } else { "done" };
-        let message = Message::user(format!(
+        let content = format!(
             "<background_result call=\"{}\" tool=\"{}\" status=\"{}\">\n{}\n</background_result>",
             call.id, tool, status, result.content
-        ));
-        self.record_message(message);
+        );
+        self.record_message(Message::user(&content));
+        if let (Some(live), Some(stage)) = (&self.reads, stage) {
+            if !result.is_error && result.spill.is_none() {
+                live.publish(&stage, "", &content);
+            }
+        }
         self.emit(Event::BackgroundResultArrived {
-            call: redact_tool_call(call),
+            call: redact_tool_call(&call),
             is_error: result.is_error,
         });
     }
 
-    /// Execute one call synchronously: hooks, write-path schedule, pipeline
-    /// dispatch, spill bound, policy/approvals.
+    #[cfg(test)]
     async fn execute_single_tool(
         &self,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
+    ) -> (ToolCall, ToolResult) {
+        self.execute_single_tool_into(call, ctx, self.reads.clone())
+            .await
+    }
+
+    /// Execute one call synchronously: hooks, write-path schedule, pipeline
+    /// dispatch, spill bound, policy/approvals.
+    async fn execute_single_tool_into(
+        &self,
+        call: &ToolCall,
+        ctx: &Arc<ToolContext>,
+        destination: Option<Arc<reads::ReadTracker>>,
     ) -> (ToolCall, ToolResult) {
         let call = match self.apply_before_tool_hooks(call) {
             Ok(c) => c,
@@ -2821,7 +2876,7 @@ impl Agent {
             self.approver.clone(),
             self.async_approver.as_deref(),
             &self.tool_cache,
-            self.reads.clone(),
+            destination.clone(),
             &call,
             ctx,
             &self.extra_allowed_tools,
@@ -2832,7 +2887,9 @@ impl Agent {
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
-            result = self.execute_tool_pipeline(&call, ctx).await;
+            result = self
+                .execute_tool_pipeline(&call, ctx, destination.as_deref())
+                .await;
         }
         self.spill_tool_result(ctx, &mut result);
         (call, result)
