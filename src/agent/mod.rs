@@ -2413,7 +2413,14 @@ impl Agent {
 
     fn apply_before_tool_hooks(&self, call: &ToolCall) -> Result<ToolCall, String> {
         match &self.hooks {
-            Some(hooks) => hooks.run_before_tool(call),
+            Some(hooks) => hooks.run_before_tool(call).inspect_err(|_| {
+                if call.name == progressive_mcp::NAME && !self.tools.contains(progressive_mcp::NAME)
+                {
+                    if let Some(discovery) = &self.progressive_mcp {
+                        discovery.record_veto();
+                    }
+                }
+            }),
             None => Ok(call.clone()),
         }
     }
