@@ -474,7 +474,7 @@ mod tests {
             ),
         ];
         let ctx = Arc::new(agent.tool_context());
-        let off = agent.execute_tools_sync(&calls[..1], &ctx).await;
+        let off = agent.execute_tools_sync(&calls[..1], &ctx, None).await;
         assert!(!off[0].content.contains("[syntax]"));
         agent.set_feedback_enabled(true);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -484,7 +484,7 @@ mod tests {
                 seen.lock().push(result.content.clone())
             }
         });
-        let results = agent.execute_tools_sync(&calls, &ctx).await;
+        let results = agent.execute_tools_sync(&calls, &ctx, None).await;
         assert!(!results[0].content.contains("[syntax]"));
         assert!(
             results[1].content.contains("\"status\":\"ok\""),
@@ -588,7 +588,7 @@ mod tests {
         std::fs::write(&fixture, "#!/bin/sh\nprintf '%10000s\\n' x\necho 'test result: FAILED. 2 passed; 1 failed;'\nexit 101\n").unwrap();
         std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
         let check = [call("test", "bash", json!({"command":"PATH=. cargo test"}))];
-        let failed = runner.execute_tools_sync(&check, &ctx).await;
+        let failed = runner.execute_tools_sync(&check, &ctx, None).await;
         assert!(failed[0].spill.is_some(), "{failed:?}");
         let summary = |r: &ToolResult| {
             serde_json::from_str::<serde_json::Value>(r.content.rsplit_once(MARKER).unwrap().1)
@@ -611,6 +611,7 @@ mod tests {
                     json!({"path":"notes.txt","content":"edited"}),
                 )],
                 &ctx,
+                None,
             )
             .await;
         assert!(overlay(&runner).contains("\"edit\""));
@@ -627,11 +628,12 @@ mod tests {
                     json!({"command":"PATH=. cargo test --no-run"}),
                 )],
                 &ctx,
+                None,
             )
             .await;
         assert!(!compile_only[0].content.contains(MARKER));
         assert!(overlay(&runner).contains("\"stale\""));
-        let passed = runner.execute_tools_sync(&check, &ctx).await;
+        let passed = runner.execute_tools_sync(&check, &ctx, None).await;
         assert_eq!(summary(&passed[0])["delta"]["failed"], -1);
         assert_eq!(summary(&passed[0])["delta"]["passed"], 1);
         runner.append_message(Message::tool("test", &passed[0].content));
@@ -653,13 +655,14 @@ mod tests {
         assert!(overlay(&runner).contains("\"compaction\""));
         *runner.session.write() = crate::session::Session::load_jsonl(&saved).unwrap();
         assert!(overlay(&runner).contains("\"resume\""));
-        let rerun = runner.execute_tools_sync(&check, &ctx).await;
+        let rerun = runner.execute_tools_sync(&check, &ctx, None).await;
         assert!(summary(&rerun[0]).get("delta").is_none());
         assert!(overlay(&runner).contains("\"fresh\""));
         runner
             .execute_tools_sync(
                 &[call("shell", "bash", json!({"command":"echo hello"}))],
                 &ctx,
+                None,
             )
             .await;
         assert!(overlay(&runner).contains("\"stale\""));
