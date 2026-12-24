@@ -5,6 +5,8 @@
 //! grok-build (moka cache, dashmap registry, parking_lot), and pi_agent_rust
 //! (stable event ordering, bounded tool recursion).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod file_checkpoint;
 mod pipeline;
 mod progressive_mcp;
 mod tool_types;
@@ -675,6 +677,8 @@ pub struct Agent {
     file_versions: Option<Arc<RwLock<crate::snapshot::FileVersionGuard>>>,
     hunk_log: Arc<RwLock<crate::hashline::HunkLog>>,
     shadow_git: Option<crate::shadow_git::ShadowGit>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    checkpoints: Option<file_checkpoint::Journal>,
     worktree_claim: Option<crate::permissions::WorktreeClaim>,
     pub exec: Arc<crate::tools::exec::ExecRegistry>,
     pub subtasks: Arc<RwLock<Vec<crate::subtask::Subtask>>>,
@@ -776,6 +780,8 @@ impl Agent {
             file_versions: None,
             hunk_log: Arc::new(RwLock::new(crate::hashline::HunkLog::new())),
             shadow_git: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            checkpoints: None,
             worktree_claim: None,
             exec: Arc::new(crate::tools::exec::ExecRegistry::new()),
             subtasks: Arc::new(RwLock::new(Vec::new())),
@@ -1101,6 +1107,10 @@ impl Agent {
 
     pub fn set_workspace_root(&mut self, path: impl Into<std::path::PathBuf>) {
         let new_root = path.into();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.workspace_root != new_root {
+            self.checkpoints = None;
+        }
         let mut sandbox_config = self.sandbox.as_ref().map(|sb| sb.config());
         if let Some(config) = sandbox_config.as_mut() {
             config.workspace_root = new_root.clone();
@@ -1627,6 +1637,10 @@ impl Agent {
 
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(journal) = &self.checkpoints {
+            journal.clear();
+        }
         self.steering.take_pending();
         self.messages.write().clear();
         self.session.write().clear();
@@ -1732,6 +1746,11 @@ impl Agent {
     /// Run a prompt through the agent loop.
     /// Streams events to subscribers, executes tools, cycles turns.
     pub async fn prompt(&mut self, text: &str) -> Result<(), AgentError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let checkpoint = self
+            .checkpoints
+            .as_mut()
+            .map(file_checkpoint::Journal::begin);
         #[cfg(feature = "script")]
         {
             self.script_run_id = uuid::Uuid::new_v4().to_string();
@@ -1770,6 +1789,8 @@ impl Agent {
         }
         #[cfg(feature = "script")]
         self.exec.wait_scripts_for(Some(&self.script_run_id)).await;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(checkpoint);
         if result.is_ok() {
             self.emit(Event::AgentEnd);
         }
@@ -2572,6 +2593,8 @@ impl Agent {
                 let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
                 let handle = tokio::spawn(async move {
                     #[cfg(feature = "script")]
                     let _script_dispatch = script_dispatch;
@@ -2586,6 +2609,8 @@ impl Agent {
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        checkpoint,
                         discovery.as_deref(),
                         discovery_scope,
                     )
@@ -2754,6 +2779,8 @@ impl Agent {
             &call,
             ctx,
             &self.extra_allowed_tools,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.checkpoints.as_ref().and_then(|j| j.active.clone()),
             self.progressive_mcp.as_deref(),
             self.scope,
         )
@@ -2823,6 +2850,9 @@ impl Agent {
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
+        #[cfg(any(target_os = "linux", target_os = "macos"))] checkpoint: Option<
+            file_checkpoint::Turn,
+        >,
         discovery: Option<&progressive_mcp::Discovery>,
         discovery_scope: Scope,
     ) -> ToolResult {
@@ -2935,7 +2965,10 @@ impl Agent {
                     // dispatches the bounded declarative plan below.
                     ToolResult::ok(&call.id, "")
                 } else {
-                    match tools.execute(&resolved_name, ctx, &call.arguments).await {
+                    let execute = tools.execute(&resolved_name, ctx, &call.arguments);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let execute = file_checkpoint::CURRENT.scope(checkpoint, execute);
+                    match execute.await {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }
@@ -6127,6 +6160,35 @@ mod tests {
         );
         let patched = std::fs::read_to_string(dir.path().join("f.txt")).unwrap();
         assert_eq!(patched, "alpha\ndelta\ngamma\n");
+    }
+
+    #[cfg(all(feature = "providers", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn file_checkpoint_spans_prompt_not_provider_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let file = dir.path().join("f.txt");
+        let dirty = "alpha\nbeta\ngamma\n";
+        std::fs::write(&file, dirty).unwrap();
+        let registry = ToolRegistry::new();
+        crate::tools::register_apply_patch_tool(&registry);
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.enable_file_checkpoints().unwrap();
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(ApplyPatchProvider {
+            calls: Default::default(),
+        }));
+        agent.prompt("go").await.unwrap();
+        assert_eq!(agent.file_checkpoint_counts(), (1, 0));
+        agent.undo(1).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), dirty);
     }
 
     #[cfg(feature = "providers")]
