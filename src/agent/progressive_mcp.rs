@@ -319,7 +319,9 @@ mod tests {
             name: NAME.into(),
             arguments: args.to_string(),
         };
-        let results = agent.execute_tools_sync(&[discover(json!({}))], &ctx).await;
+        let results = agent
+            .execute_tools_sync(&[discover(json!({}))], &ctx, None)
+            .await;
         let search: Value = serde_json::from_str(&results[0].content).unwrap();
         assert_eq!(
             search["tools"],
