@@ -367,15 +367,16 @@ impl ToolContext {
             requested
                 .strip_prefix(&turn.root.path)
                 .or_else(|_| requested.strip_prefix(&self.workspace_root))
-                .ok()?
+                .ok()
         } else {
-            requested
+            Some(requested)
         };
-        let relative = relative.strip_prefix(".").unwrap_or(relative);
-        if relative != path || !eligible(path) {
+        if !eligible(path) {
             return None;
         }
-        let safe = safe_text(next);
+        // An alias cannot be recorded, but may rewrite a pending canonical target.
+        let direct = relative.is_some_and(|p| p.strip_prefix(".").unwrap_or(p) == path);
+        let safe = direct && safe_text(next);
         let mut lock = turn.pending.lock();
         let Some(changes) = lock.as_mut() else {
             return Some(Err(conflict(path)));
@@ -729,6 +730,28 @@ mod tests {
             assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), next);
             assert_eq!(agent.redo(1).unwrap(), [Path::new("b")]);
         }
+    }
+
+    #[tokio::test]
+    async fn alias_rewrite_leaves_only_unrelated_files_undoable() {
+        let (dir, mut agent) = setup();
+        symlink("a", dir.path().join("alias")).unwrap();
+        write_turn(
+            &mut agent,
+            &[("a", "original"), ("b", "other"), ("alias", "rewritten")],
+        )
+        .await;
+        assert_eq!(agent.undo(1).unwrap(), [Path::new("b")]);
+        assert!(!dir.path().join("b").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a")).unwrap(),
+            "rewritten"
+        );
+        assert_eq!(agent.redo(1).unwrap(), [Path::new("b")]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("alias")).unwrap(),
+            "rewritten"
+        );
     }
 
     #[tokio::test]

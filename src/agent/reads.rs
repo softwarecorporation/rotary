@@ -19,7 +19,11 @@ pub(crate) fn current() -> Option<Arc<ReadTracker>> {
 }
 
 #[derive(Default)]
-pub(crate) struct ReadTracker(Mutex<BTreeMap<PathBuf, Observation>>);
+pub(crate) struct ReadTracker(
+    Mutex<BTreeMap<PathBuf, Observation>>,
+    // Ordinary reads can elide against delivered content, never sibling calls.
+    Option<Arc<ReadTracker>>,
+);
 
 pub(super) type PipelineReads = HashMap<String, Arc<ReadTracker>>;
 
@@ -55,6 +59,10 @@ pub(crate) enum ReadRange {
 }
 
 impl ReadTracker {
+    pub(super) fn stage(self: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self(Mutex::default(), Some(self.clone())))
+    }
+
     pub fn clear(&self) {
         self.0.lock().clear();
     }
@@ -66,8 +74,16 @@ impl ReadTracker {
     pub(super) fn retain_visible(&self, messages: &[super::Message]) {
         let visible: HashSet<_> = messages
             .iter()
-            .filter(|m| m.role == super::Role::Tool)
-            .filter_map(|m| Some((m.tool_call_id.clone()?, digest_bytes(m.content.as_bytes()))))
+            .filter_map(|m| {
+                let id = match m.role {
+                    super::Role::Tool => m.tool_call_id.clone()?,
+                    super::Role::User if m.content.starts_with("<background_result ") => {
+                        String::new()
+                    }
+                    _ => return None,
+                };
+                Some((id, digest_bytes(m.content.as_bytes())))
+            })
             .collect();
         self.0.lock().retain(|_, file| {
             file.ranges.retain(|_, read| visible.contains(&read.source));
@@ -78,7 +94,7 @@ impl ReadTracker {
     pub(super) fn publish(&self, staged: &Self, id: &str, output: &str) {
         let mut files = self.0.lock();
         for (path, mut read) in std::mem::take(&mut *staged.0.lock()) {
-            // Only the enclosing pipeline result appears in provider history.
+            // History contains the enclosing result, including any wrapper.
             for range in read.ranges.values_mut() {
                 range.source = (id.to_owned(), digest_bytes(output.as_bytes()));
             }
@@ -101,7 +117,7 @@ impl ReadTracker {
         output: &mut String,
     ) {
         let digest = digest_bytes(content.as_bytes());
-        let mut files = self.0.lock();
+        let mut files = self.1.as_deref().unwrap_or(self).0.lock();
         if files.get(path).is_some_and(|file| file.digest != digest) {
             files.remove(path);
             output.push_str(
@@ -117,17 +133,11 @@ impl ReadTracker {
         {
             return;
         }
-        let file = files.entry(path.to_owned()).or_insert_with(|| Observation {
-            digest,
-            len: content.len() as u64,
-            line_count: content.lines().count(),
-            ..Observation::default()
-        });
         // Elision consumes suppression, not the earlier inline result's coverage.
         if !force
-            && file
-                .ranges
-                .get_mut(&range)
+            && files
+                .get_mut(path)
+                .and_then(|file| file.ranges.get_mut(&range))
                 .is_some_and(|read| std::mem::take(&mut read.suppress_next))
         {
             let header_len = match range {
@@ -138,6 +148,16 @@ impl ReadTracker {
             output.push_str("Unchanged since previous read of this range. Repeat or use force=true to show content again.");
             return;
         }
+        if self.1.is_some() {
+            drop(files);
+            files = self.0.lock();
+        }
+        let file = files.entry(path.to_owned()).or_insert_with(|| Observation {
+            digest,
+            len: content.len() as u64,
+            line_count: content.lines().count(),
+            ..Observation::default()
+        });
         let id = ACTIVE
             .with(|active| active.as_ref().map(|(_, id)| id.clone()))
             .unwrap_or_default();
@@ -339,48 +359,105 @@ mod tests {
                 {{"id":"overwrite","tool":"write","arguments":{WRITE}}}
             ],"output":{{"select":[{{"step":"file"}},{{"step":"overwrite"}}]}}}}"#
         );
-        let result = run(&agent, "tool_pipeline", &plan).await;
+        let calls = [
+            ToolCall {
+                id: "p".into(),
+                name: "tool_pipeline".into(),
+                arguments: plan,
+            },
+            ToolCall {
+                id: "w".into(),
+                name: "write".into(),
+                arguments: WRITE.into(),
+            },
+        ];
+        let mut background = crate::agent::BackgroundQueue::new();
+        let results = agent
+            .execute_tools(&calls, &Arc::new(agent.tool_context()), &mut background)
+            .await;
+        let result = &results[0];
         assert!(result.content.contains("three"), "{}", result.content);
         assert!(
             result.content.contains("Read the full file"),
             "{}",
             result.content
         );
+        assert!(results[1].is_error && results[1].content.contains("Read the full file"));
+        agent.deliver_tool_results(&results, &mut background);
         assert!(!run(&agent, "write", WRITE).await.is_error);
     }
 
     #[tokio::test]
-    async fn spawned_agent_dispatch_tracks_reads_without_modifying_tool_context() {
+    async fn same_response_read_cannot_authorize_overwrite() {
         let (dir, mut agent) = fixture();
         agent.set_read_tracking_enabled(true);
+        agent.async_tools.enabled = false;
         let ctx = Arc::new(crate::agent::ToolContext::new(dir.path()));
         let call = |name: &str, args: &str| ToolCall {
             id: name.into(),
             name: name.into(),
             arguments: args.into(),
         };
-        let results = agent
-            .execute_tools_sync(
-                &[
-                    call("write", WRITE),
-                    call("read", READ),
-                    call("read", READ),
-                    call("write", WRITE),
-                ],
-                &ctx,
-                None,
-            )
-            .await;
-        assert!(results[0].is_error);
-        assert!(results[1..3].iter().any(|r| r.content.contains("one")));
-        assert!(results[1..3]
-            .iter()
-            .any(|r| r.content.contains("Unchanged")));
-        assert!(!results[3].is_error);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("a")).unwrap(),
-            "replacement"
-        );
+        let mut background = crate::agent::BackgroundQueue::new();
+        let calls = [call("read", READ), call("write", WRITE)];
+        let results = agent.execute_tools(&calls, &ctx, &mut background).await;
+        assert!(results[0].content.contains("three"));
+        assert!(results[1].is_error && results[1].content.contains("Read the full file"));
+        let path = dir.path().join("a");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        agent.deliver_tool_results(&results, &mut background);
+        let next = agent.execute_tools(&calls, &ctx, &mut background).await;
+        assert!(next[0].content.contains("Unchanged"));
+        assert!(!next[1].is_error);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[tokio::test]
+    async fn completed_background_read_requires_delivery_not_placeholder() {
+        let (_dir, mut agent) = fixture();
+        agent.set_read_tracking_enabled(true);
+        agent.async_tools.sync_window = std::time::Duration::ZERO;
+        let read = agent.tools.remove("read").unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        agent
+            .tools
+            .register(crate::agent::ToolDefinition::new_boxed(
+                "read",
+                "delayed read",
+                "{}",
+                Box::new(move |ctx, args| {
+                    let gate = gate.clone();
+                    let result = read.execute.call(ctx, args);
+                    Box::pin(async move {
+                        let result = result.await;
+                        gate.notified().await;
+                        result
+                    })
+                }),
+            ));
+        let ctx = Arc::new(agent.tool_context());
+        let mut background = crate::agent::BackgroundQueue::new();
+        let call = ToolCall {
+            id: "r".into(),
+            name: "read_file".into(),
+            arguments: READ.into(),
+        };
+        let results = agent.execute_tools(&[call], &ctx, &mut background).await;
+        assert!(results[0].content.contains("[running in background]"));
+        agent.deliver_tool_results(&results, &mut background);
+        release.notify_one();
+        let finished = background.drain_all().await.pop().unwrap();
+        assert!(finished.1.content.contains("three"));
+        assert!(run(&agent, "write", WRITE).await.is_error);
+        agent.deliver_background_result(&ctx, finished);
+        agent
+            .reads
+            .as_ref()
+            .unwrap()
+            .retain_visible(&agent.request_messages());
+        assert!(!run(&agent, "write", WRITE).await.is_error);
     }
 
     #[tokio::test]
