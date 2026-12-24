@@ -1446,8 +1446,25 @@ impl Agent {
     fn request_messages(&self) -> Vec<Message> {
         let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        if tokens >= self.auto_compact_threshold() {
-            project_compact(&msgs, &self.compaction_config()).messages
+        let mut config = self.compaction_config();
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            // The newest input can itself exceed keep_recent. Never drop it
+            // or return a tool result without its assistant call.
+            let mut start = msgs.len().saturating_sub(1);
+            while start > 0 && msgs[start].role == Role::Tool {
+                start -= 1;
+            }
+            config.keep_recent = config
+                .keep_recent
+                .max(estimate_messages(&msgs[start..]) + msgs.len() - start);
+        }
+        if tokens >= config.trigger_threshold {
+            project_compact(&msgs, &config).messages
         } else {
             msgs
         }
@@ -4544,6 +4561,11 @@ mod tests {
         assert_eq!(agent.request_messages(), request);
         agent.auto_compact_after = 100_000;
         assert_eq!(agent.request_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.append_message(Message::user("q".repeat(10_000)));
+        let pruned = agent.request_messages();
+        assert!(estimate_messages(&pruned) + 3500 <= 10_000);
+        assert_eq!(pruned.last().unwrap().role, Role::User);
     }
 
     #[test]
