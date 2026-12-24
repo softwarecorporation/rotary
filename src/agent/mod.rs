@@ -2176,6 +2176,14 @@ impl Agent {
                     self.emit(Event::PlanDecided {
                         decision: decision.clone(),
                     });
+                    if !matches!(decision, PlanDecision::Approve) {
+                        for call in &tool_calls {
+                            self.record_message(Message::tool(
+                                &call.id,
+                                "Error: tool not run because the plan was not approved.",
+                            ));
+                        }
+                    }
                     match decision {
                         PlanDecision::Approve => {
                             plan_approved = true;
@@ -5028,6 +5036,11 @@ mod tests {
             "a rejected plan still ran its tools"
         );
         assert!(seen.lock().iter().any(|l| l == "plan_proposed:1"));
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+        assert!(history[2].content.starts_with("Error:"));
+        assert_eq!(history[3].role, Role::User);
         assert!(
             message_texts(&agent)
                 .iter()
@@ -5076,6 +5089,9 @@ mod tests {
             provider_calls.load(Ordering::SeqCst) > 1,
             "revision did not loop back to the model"
         );
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert!(
             message_texts(&agent)
                 .iter()
