@@ -203,21 +203,18 @@ fn classify(command: &str) -> Option<Kind> {
             (program, flag),
             ("vitest", "list" | "bench" | "init" | "--mergeReports")
                 | ("go", "-c" | "-n" | "-list" | "-test.list" | "-help" | "-i")
-                | (
-                    "make",
-                    "-n" | "-q" | "-t" | "--just-print" | "--recon" | "--question" | "--touch"
-                )
-                | ("jest" | "vitest" | "make", "-v")
+                | ("jest" | "vitest", "-v")
         )
     }) {
         return None;
     }
+    // Make targets are project-defined and inherited MAKEFLAGS can silently skip recipes.
     match (program, words.next(), words.next()) {
-        ("cargo" | "go" | "make", Some("build" | "check" | "clippy"), _)
+        ("cargo" | "go", Some("build" | "check" | "clippy"), _)
         | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("build" | "typecheck")) => {
             Some(Kind::Build)
         }
-        ("cargo" | "go" | "make" | "npm" | "pnpm" | "yarn" | "bun", Some("test"), _)
+        ("cargo" | "go" | "npm" | "pnpm" | "yarn" | "bun", Some("test"), _)
         | ("npm" | "pnpm" | "yarn" | "bun", Some("run"), Some("test"))
         | ("pytest" | "jest" | "vitest", _, _)
         | ("python" | "python3", Some("-m"), Some("pytest")) => Some(Kind::Test),
@@ -528,6 +525,14 @@ mod tests {
             "go test -list=.",
             "make -n test",
             "make test --just-print",
+            "make test -sn",
+            "MAKEFLAGS=n make test",
+            "GNUMAKEFLAGS=--dry-run make test",
+            "make test MAKEFLAGS=-n",
+            "make test",
+            "make check",
+            "make build",
+            "make clippy",
         ] {
             assert!(classify(command).is_none(), "{command}");
         }
@@ -600,6 +605,23 @@ mod tests {
                 .clone()
         };
         assert!(overlay(&runner).contains("\"fresh\""));
+        let make = root.path().join("make");
+        std::fs::write(&make, "#!/bin/sh\necho false\n").unwrap();
+        std::fs::set_permissions(&make, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dry_run = runner
+            .execute_tools_sync(
+                &[call(
+                    "dry",
+                    "bash",
+                    json!({"command":"PATH=. make test -sn"}),
+                )],
+                &ctx,
+                None,
+            )
+            .await;
+        assert_eq!(dry_run[0].content.trim(), "false");
+        assert!(overlay(&runner).contains("\"stale\""));
+        assert!(overlay(&runner).contains("\"exit_code\":101"));
         runner
             .execute_tools_sync(
                 &[call(
