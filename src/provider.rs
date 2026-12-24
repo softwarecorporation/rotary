@@ -403,31 +403,59 @@ impl Provider for OpenAIProvider {
 
         let byte_stream = response.bytes_stream();
         let sse_stream = eventsource_stream::Eventsource::eventsource(byte_stream);
-        let provider_id = self.provider_id.clone();
-
-        use futures::StreamExt;
-        let mapped = sse_stream
-            .scan(StreamState::default(), move |state, event_result| {
-                let result = match event_result {
-                    Ok(event) if event.data == "[DONE]" => vec![Ok(StreamEvent::Done)],
-                    Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
-                        Ok(json) => parse_sse_events(&json, &provider_id, state),
-                        Err(e) => {
-                            debug!(
-                                "sse parse error: {e} (data: {})",
-                                &event.data[..event.data.len().min(200)]
-                            );
-                            Vec::new()
-                        }
-                    },
-                    Err(e) => vec![Err(ProviderError::Stream(e.to_string()))],
-                };
-                std::future::ready(Some(result))
-            })
-            .flat_map(futures::stream::iter);
-
-        Ok(Box::new(Box::pin(mapped)))
+        Ok(provider_events(sse_stream, self.provider_id.clone()))
     }
+}
+
+#[cfg(feature = "providers")]
+fn provider_events<E: std::fmt::Display + Send + 'static>(
+    sse_stream: impl futures::Stream<Item = Result<eventsource_stream::Event, E>>
+        + Send
+        + Unpin
+        + 'static,
+    provider_id: String,
+) -> StreamResult {
+    use futures::{stream, StreamExt};
+    use tokio::time::{timeout_at, Instant};
+
+    let initial = Some((sse_stream, provider_id, StreamState::default()));
+    let mapped = stream::unfold(initial, |next| async move {
+        let (mut sse, provider_id, mut state) = next?;
+        let mut events = Vec::new();
+        if state.awaiting_usage {
+            // A finished choice is already successful. Don't retry it if the
+            // optional trailer is missing, the connection fails or it stalls.
+            let deadline = Instant::now() + std::time::Duration::from_secs(1);
+            while Instant::now() < deadline {
+                let Ok(Some(Ok(event))) = timeout_at(deadline, sse.next()).await else {
+                    break;
+                };
+                if event.data == "[DONE]" {
+                    break;
+                }
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) {
+                    if let Some(usage) = json.get("usage").and_then(parse_token_usage) {
+                        events.push(Ok(StreamEvent::Usage(usage)));
+                        break;
+                    }
+                }
+            }
+            events.push(Ok(StreamEvent::Done));
+            return Some((events, None));
+        }
+        match sse.next().await? {
+            Ok(event) if event.data == "[DONE]" => events.push(Ok(StreamEvent::Done)),
+            Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
+                Ok(json) => events = parse_sse_events(&json, &provider_id, &mut state),
+                Err(e) => debug!("sse parse error: {e}"),
+            },
+            Err(e) => events.push(Err(ProviderError::Stream(e.to_string()))),
+        }
+        let done = matches!(events.last(), Some(Ok(StreamEvent::Done)));
+        Some((events, (!done).then_some((sse, provider_id, state))))
+    })
+    .flat_map(stream::iter);
+    Box::new(Box::pin(mapped))
 }
 
 #[cfg(feature = "providers")]
@@ -607,6 +635,7 @@ fn anthropic_request(
 struct StreamState {
     tool_calls: BTreeMap<usize, ToolCall>,
     usage: crate::cost::TokenUsage,
+    awaiting_usage: bool,
 }
 
 #[cfg(feature = "providers")]
@@ -625,7 +654,8 @@ fn parse_sse_events(
     // dropped the tool calls and stalled the agent loop.
     let mut events = Vec::new();
 
-    if let Some(usage) = json.get("usage").and_then(parse_token_usage) {
+    let usage = json.get("usage").and_then(parse_token_usage);
+    if let Some(usage) = usage {
         events.push(Ok(StreamEvent::Usage(usage)));
     }
 
@@ -674,9 +704,6 @@ fn parse_sse_events(
     let finish = json["choices"][0]
         .get("finish_reason")
         .and_then(|f| f.as_str());
-    if matches!(finish, Some("stop")) {
-        events.push(Ok(StreamEvent::Done));
-    }
     if matches!(finish, Some("tool_calls")) {
         events.extend(
             state
@@ -685,6 +712,15 @@ fn parse_sse_events(
                 .into_values()
                 .map(|call| Ok(StreamEvent::ToolCall(call))),
         );
+    }
+    // Only OpenAI requests stream_options.include_usage. Emit deltas and
+    // assembled tools now, but let its usage-only chunk precede Done.
+    if finish == Some("stop") || (provider_id == "openai" && finish == Some("tool_calls")) {
+        if provider_id == "openai" && usage.is_none() {
+            state.awaiting_usage = true;
+        } else {
+            events.push(Ok(StreamEvent::Done));
+        }
     }
 
     events
@@ -954,6 +990,74 @@ mod tests {
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"], tools[0]);
         assert!(body.get("stream_options").is_none());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_stop_delivers_usage_before_done() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2860,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let mut events = provider_events(sse, "openai".into());
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Delta(text))) if text == "pong")
+        );
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Usage(usage))) if usage.input_tokens == 2860)
+        );
+        assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(events.next().await.is_none());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test(start_paused = true)]
+    async fn only_openai_waits_for_missing_usage_and_wait_is_bounded() {
+        use eventsource_stream::Eventsource;
+        use futures::{stream, StreamExt};
+        use tokio::time::{timeout, Duration, Instant};
+
+        for provider in ["custom", "openai"] {
+            let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+            let sse = stream::iter([Ok::<_, std::io::Error>(stop)])
+                .chain(stream::pending())
+                .eventsource();
+            let mut events = provider_events(sse, provider.into());
+            let start = Instant::now();
+            let event = timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap();
+            assert!(matches!(event, Some(Ok(StreamEvent::Done))));
+            assert_eq!(start.elapsed().is_zero(), provider == "custom");
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_tool_call_precedes_usage_trailer() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let mut events = provider_events(sse, "openai".into());
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::ToolCall(call))) if call.id == "call_1" && call.name == "ls" && call.arguments == "{}")
+        );
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Usage(usage))) if usage.input_tokens == 42)
+        );
+        assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(events.next().await.is_none());
     }
 
     #[cfg(feature = "providers")]
