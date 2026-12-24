@@ -9,6 +9,7 @@
 mod file_checkpoint;
 mod pipeline;
 mod progressive_mcp;
+pub(crate) mod reads;
 mod tool_types;
 mod turn;
 pub use tool_types::*;
@@ -337,7 +338,20 @@ pub fn is_planning_content(content: &str) -> bool {
 }
 
 pub fn wipe_planning_tokens(messages: &mut Vec<Message>) {
-    messages.retain(|m| !is_planning_content(&m.content));
+    messages.retain_mut(|m| retain_after_plan_approval(m.role, &mut m.content, &m.tool_calls));
+}
+
+// Only assistant prose is a plan. A call must survive to pair with its result.
+pub(crate) fn retain_after_plan_approval(
+    role: Role,
+    content: &mut String,
+    calls: &[ToolCall],
+) -> bool {
+    if role != Role::Assistant || !is_planning_content(content) {
+        return true;
+    }
+    content.clear();
+    !calls.is_empty()
 }
 
 pub type Subscriber = Arc<dyn Fn(&Event) + Send + Sync>;
@@ -374,6 +388,7 @@ impl Default for AsyncToolsConfig {
 /// One tool call that was backgrounded after outliving the sync window.
 struct BackgroundCall {
     call: ToolCall,
+    reads: Option<Arc<reads::ReadTracker>>,
     /// Result slot in the callset that hedged this call, while that callset
     /// has not returned to the model yet. `None` once the placeholder has
     /// been recorded as the call's tool message.
@@ -388,7 +403,11 @@ struct BackgroundCall {
 #[derive(Default)]
 struct BackgroundQueue {
     calls: Vec<BackgroundCall>,
+    // Key by result slot, not provider IDs (which may repeat).
+    inline_reads: std::collections::HashMap<usize, Arc<reads::ReadTracker>>,
 }
+
+type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
 
 impl Drop for BackgroundQueue {
     fn drop(&mut self) {
@@ -411,9 +430,19 @@ impl BackgroundQueue {
         self.calls.push(pending);
     }
 
+    fn stage_reads(
+        &mut self,
+        slot: usize,
+        live: &Arc<reads::ReadTracker>,
+    ) -> Arc<reads::ReadTracker> {
+        let stage = live.stage();
+        self.inline_reads.insert(slot, stage.clone());
+        stage
+    }
+
     /// Remove calls whose tasks already finished, returning their results.
     /// Tasks that died without sending (panic) become error results.
-    fn reap_finished(&mut self) -> Vec<(ToolCall, ToolResult)> {
+    fn reap_finished(&mut self) -> Vec<BackgroundResult> {
         let mut finished = Vec::new();
         let mut idx = 0;
         while idx < self.calls.len() {
@@ -421,7 +450,7 @@ impl BackgroundQueue {
                 Ok((call, result)) => {
                     let pending = self.calls.swap_remove(idx);
                     pending.handle.abort();
-                    finished.push((call, result));
+                    finished.push((call, result, pending.reads));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     let pending = self.calls.swap_remove(idx);
@@ -429,6 +458,7 @@ impl BackgroundQueue {
                     finished.push((
                         pending.call,
                         ToolResult::err(id, "background tool task failed"),
+                        None,
                     ));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
@@ -478,22 +508,25 @@ impl BackgroundQueue {
     /// are delivered as `<background_result>` messages instead of slots.
     fn close_open_slots(&mut self) {
         for pending in &mut self.calls {
-            pending.open_slot = None;
+            if let Some(slot) = pending.open_slot.take() {
+                pending.reads = self.inline_reads.remove(&slot);
+            }
         }
     }
 
     /// Wait for every pending call and return their results. Used when the
     /// turn completes so no call outlives it.
-    async fn drain_all(&mut self) -> Vec<(ToolCall, ToolResult)> {
+    async fn drain_all(&mut self) -> Vec<BackgroundResult> {
         let mut results = Vec::new();
         while let Some(mut pending) = self.calls.pop() {
             let outcome = pending.rx.recv().await;
             pending.handle.abort();
             match outcome {
-                Some((call, result)) => results.push((call, result)),
+                Some((call, result)) => results.push((call, result, pending.reads)),
                 None => results.push((
                     pending.call.clone(),
                     ToolResult::err(&pending.call.id, "background tool task failed"),
+                    None,
                 )),
             }
         }
@@ -619,6 +652,7 @@ pub struct Agent {
     pub todo_state: Arc<RwLock<TodoState>>,
     /// Hashline visibility from the last tagged read, shared across tool calls.
     hashline_sight: Arc<RwLock<crate::hashline::HashlineSight>>,
+    reads: Option<Arc<reads::ReadTracker>>,
     /// Opt-in command that must pass before a task can complete.
     pub quality_gate: Option<QualityGateConfig>,
     #[cfg(feature = "graph-memory")]
@@ -727,6 +761,7 @@ impl Agent {
             todo_config: None,
             todo_state: Arc::new(RwLock::new(TodoState::default())),
             hashline_sight: Arc::new(RwLock::new(crate::hashline::HashlineSight::new())),
+            reads: None,
             quality_gate: None,
             #[cfg(feature = "graph-memory")]
             semantic_recall: None,
@@ -821,6 +856,21 @@ impl Agent {
     pub fn set_model_binding(&mut self, binding: ModelBinding) {
         self.model = binding.model_id.clone();
         self.model_binding = Some(binding);
+    }
+
+    /// Track builtin reads, warn about external changes and require a current
+    /// full read before overwriting a file. Disabled by default.
+    pub fn set_read_tracking_enabled(&mut self, enabled: bool) {
+        if enabled != self.reads.is_some() {
+            self.reads = enabled.then(Arc::default);
+            self.tool_cache.invalidate_all();
+        }
+    }
+
+    fn clear_reads(&self) {
+        if let Some(reads) = &self.reads {
+            reads.clear();
+        }
     }
 
     pub fn enable_file_guards(&mut self) {
@@ -1120,6 +1170,9 @@ impl Agent {
             config.workspace = new_root.clone();
         }
 
+        if self.workspace_root != new_root {
+            self.clear_reads();
+        }
         self.workspace_root = new_root;
         self.invalidate_snapshot_authorizer();
         // Rebuild confinement against the new root while retaining custom
@@ -1483,11 +1536,16 @@ impl Agent {
         let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
         let config = self.compaction_config();
-        if tokens >= config.trigger_threshold {
+        let messages = if tokens >= config.trigger_threshold {
             project_compact(&msgs, &config).messages
         } else {
             msgs
+        };
+        // History can change even when the request doesn't need compaction.
+        if let Some(reads) = &self.reads {
+            reads.retain_visible(&messages);
         }
+        messages
     }
 
     /// Add request-only engine state as a suffix of a cloned transcript.
@@ -1637,6 +1695,7 @@ impl Agent {
 
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
+        self.clear_reads();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(journal) = &self.checkpoints {
             journal.clear();
@@ -1871,10 +1930,8 @@ impl Agent {
 
             // Deliver results from backgrounded calls that finished since the
             // last model round, so this round sees them.
-            for (call, result) in background.reap_finished() {
-                let mut result = result;
-                self.spill_tool_result(&ctx, &mut result);
-                self.deliver_background_result(&call, &result);
+            for result in background.reap_finished() {
+                self.deliver_background_result(&ctx, result);
             }
 
             let mut base_system =
@@ -1947,6 +2004,10 @@ impl Agent {
                             // Cancellation can skip this poll entirely. Commit steering only
                             // here, and reuse the same request for transient retries.
                             if attempts == 0 {
+                                let warning = match &self.reads {
+                                    Some(reads) => reads.stale_warning().await,
+                                    None => None,
+                                };
                                 if iteration > 0 {
                                     for text in self.steering.take_pending() {
                                         self.record_message(Message::user(text.clone()));
@@ -1956,6 +2017,9 @@ impl Agent {
                                     }
                                 }
                                 messages = self.request_messages_with_todo_state();
+                                if let Some(warning) = warning {
+                                    messages.push(Message::user(warning));
+                                }
                                 self.audit_prompt(&messages, &system, &tool_definitions);
                             }
                             let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
@@ -2116,10 +2180,8 @@ impl Agent {
                 // deliver their results, and give the model one more round to
                 // react before actually completing.
                 if !background.is_empty() {
-                    for (call, result) in background.drain_all().await {
-                        let mut result = result;
-                        self.spill_tool_result(&ctx, &mut result);
-                        self.deliver_background_result(&call, &result);
+                    for result in background.drain_all().await {
+                        self.deliver_background_result(&ctx, result);
                     }
                     continue;
                 }
@@ -2317,13 +2379,11 @@ impl Agent {
                     self.emit(Event::TodoUpdated { todos: update });
                 }
             }
-            for result in &results {
-                #[cfg(feature = "zkr-memory")]
-                {
-                    tool_error_seen |= result.is_error;
-                }
-                self.record_message(Message::tool(&result.id, &result.content));
+            #[cfg(feature = "zkr-memory")]
+            {
+                tool_error_seen |= results.iter().any(|result| result.is_error);
             }
+            self.deliver_tool_results(&results, &mut background);
             if let Some(scope) = pending_scope.lock().take() {
                 self.set_scope(scope);
             }
@@ -2462,7 +2522,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
     ) -> Vec<ToolResult> {
-        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled)
+        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled, None)
             .await
     }
 
@@ -2474,9 +2534,10 @@ impl Agent {
         &self,
         calls: &[ToolCall],
         ctx: &Arc<ToolContext>,
+        staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let mut background = BackgroundQueue::new();
-        self.execute_tools_inner(calls, ctx, &mut background, false)
+        self.execute_tools_inner(calls, ctx, &mut background, false, staged)
             .await
     }
 
@@ -2486,6 +2547,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
         allow_hedge: bool,
+        mut staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let classified: Vec<(String, String, ToolEffect)> = calls
             .iter()
@@ -2531,7 +2593,13 @@ impl Agent {
                 // every step observes its inputs' completed results.
                 if normalize_tool_name(&original.name) == "tool_pipeline" {
                     self.emit(Event::ToolExecutionStart(redact_tool_call(original)));
-                    let (call, result) = self.execute_single_tool(original, ctx).await;
+                    let destination = self
+                        .reads
+                        .as_ref()
+                        .map(|live| background.stage_reads(idx, live));
+                    let (call, result) = self
+                        .execute_single_tool_into(original, ctx, destination)
+                        .await;
                     if result.requires_approval() {
                         self.emit(Event::ApprovalRequired(
                             crate::permissions::ApprovalRequest::from_call(
@@ -2589,6 +2657,15 @@ impl Agent {
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
                 let tool_cache = self.tool_cache.clone();
+                // Writes only see prior deliveries. Pipeline steps have an
+                // additional selection boundary before the outer delivery.
+                let reads = match (&self.reads, normalize_tool_name(&call.name)) {
+                    (Some(live), "read") => Some(match staged.as_deref_mut() {
+                        Some(steps) => steps.entry(original.id.clone()).or_default().clone(),
+                        None => background.stage_reads(idx, live),
+                    }),
+                    _ => self.reads.clone(),
+                };
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
                 let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -2606,6 +2683,7 @@ impl Agent {
                         approver.clone(),
                         async_approver.as_deref(),
                         &tool_cache,
+                        reads,
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
@@ -2683,6 +2761,7 @@ impl Agent {
                         results[task.idx] = Some(placeholder);
                         background.push(BackgroundCall {
                             call: task.call,
+                            reads: None,
                             open_slot: Some(task.idx),
                             handle: task.handle,
                             rx: task.rx,
@@ -2731,27 +2810,60 @@ impl Agent {
         None
     }
 
+    fn deliver_tool_results(&self, results: &[ToolResult], background: &mut BackgroundQueue) {
+        for (slot, result) in results.iter().enumerate() {
+            self.record_message(Message::tool(&result.id, &result.content));
+            if let (Some(live), Some(stage)) = (&self.reads, background.inline_reads.remove(&slot))
+            {
+                if !result.is_error && result.spill.is_none() {
+                    live.publish(&stage, &result.id, &result.content);
+                }
+            }
+        }
+    }
+
     /// Record a finished background call's result and tell the model.
-    fn deliver_background_result(&self, call: &ToolCall, result: &ToolResult) {
+    fn deliver_background_result(
+        &self,
+        ctx: &ToolContext,
+        (call, mut result, stage): BackgroundResult,
+    ) {
+        self.spill_tool_result(ctx, &mut result);
         let tool = normalize_tool_name(&call.name).to_string();
         let status = if result.is_error { "error" } else { "done" };
-        let message = Message::user(format!(
+        let content = format!(
             "<background_result call=\"{}\" tool=\"{}\" status=\"{}\">\n{}\n</background_result>",
             call.id, tool, status, result.content
-        ));
-        self.record_message(message);
+        );
+        self.record_message(Message::user(&content));
+        if let (Some(live), Some(stage)) = (&self.reads, stage) {
+            if !result.is_error && result.spill.is_none() {
+                live.publish(&stage, "", &content);
+            }
+        }
         self.emit(Event::BackgroundResultArrived {
-            call: redact_tool_call(call),
+            call: redact_tool_call(&call),
             is_error: result.is_error,
         });
     }
 
-    /// Execute one call synchronously: hooks, write-path schedule, pipeline
-    /// dispatch, spill bound, policy/approvals.
+    #[cfg(test)]
     async fn execute_single_tool(
         &self,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
+    ) -> (ToolCall, ToolResult) {
+        self.execute_single_tool_into(call, ctx, self.reads.clone())
+            .await
+    }
+
+    /// Execute one call synchronously: hooks, write-path schedule, pipeline
+    /// dispatch, spill bound, policy/approvals.
+    async fn execute_single_tool_into(
+        &self,
+        call: &ToolCall,
+        ctx: &Arc<ToolContext>,
+        destination: Option<Arc<reads::ReadTracker>>,
     ) -> (ToolCall, ToolResult) {
         let call = match self.apply_before_tool_hooks(call) {
             Ok(c) => c,
@@ -2776,6 +2888,7 @@ impl Agent {
             self.approver.clone(),
             self.async_approver.as_deref(),
             &self.tool_cache,
+            destination.clone(),
             &call,
             ctx,
             &self.extra_allowed_tools,
@@ -2786,7 +2899,9 @@ impl Agent {
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
-            result = self.execute_tool_pipeline(&call, ctx).await;
+            result = self
+                .execute_tool_pipeline(&call, ctx, destination.as_deref())
+                .await;
         }
         self.spill_tool_result(ctx, &mut result);
         (call, result)
@@ -2847,6 +2962,7 @@ impl Agent {
         approver: Option<Arc<dyn Approver>>,
         async_approver: Option<&dyn AsyncApprover>,
         tool_cache: &Cache<String, ToolResult>,
+        reads: Option<Arc<reads::ReadTracker>>,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
@@ -2950,7 +3066,9 @@ impl Agent {
                     resolved_name,
                     call.arguments
                 );
-                if effect == ToolEffect::Read {
+                // Tracked reads must observe disk and refresh hashline visibility.
+                let tracked_read = reads.is_some() && resolved_name == "read";
+                if effect == ToolEffect::Read && !tracked_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);
                         return ToolResult::ok(&call.id, cached.content);
@@ -2968,7 +3086,8 @@ impl Agent {
                     let execute = tools.execute(&resolved_name, ctx, &call.arguments);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     let execute = file_checkpoint::CURRENT.scope(checkpoint, execute);
-                    match execute.await {
+                    let reads = reads.map(|tracker| (tracker, call.id.clone()));
+                    match reads::ACTIVE.scope(reads, execute).await {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }
@@ -2980,13 +3099,13 @@ impl Agent {
 
                 if !result.is_error {
                     match effect {
-                        ToolEffect::Read => {
+                        ToolEffect::Read if !tracked_read => {
                             tool_cache.insert(cache_key, result.clone()).await;
                         }
                         ToolEffect::Write | ToolEffect::Process => {
                             tool_cache.invalidate_all();
                         }
-                        ToolEffect::Network => {}
+                        ToolEffect::Read | ToolEffect::Network => {}
                     }
                 }
 
@@ -3016,6 +3135,7 @@ impl Agent {
             return;
         }
         let archived_ids = self.session.read().ids_matching(&proj.archived);
+        self.clear_reads();
         let artifact_reference = self.archive_raven(&proj.archived);
         let summary = if proj.summary.is_empty() {
             String::new()
@@ -3335,6 +3455,7 @@ impl Agent {
         let removed_end = (system_end + result.removed_count).min(snapshot.len());
         let archived = snapshot[system_end..removed_end].to_vec();
         let archived_ids = self.session.read().ids_matching(&archived);
+        self.clear_reads();
         let artifact_reference = self.archive_raven(&archived);
         let summary = compacted_history_note(
             format!(
@@ -4076,6 +4197,7 @@ mod tests {
                     },
                 ],
                 &ctx,
+                None,
             )
             .await;
         assert!(results.iter().all(|result| {
@@ -6074,6 +6196,44 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn plan_approval_preserves_prior_read_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "[planning] file contents").unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_policy(Policy::full_access());
+        agent.set_read_tracking_enabled(true);
+        agent.set_plan_approver(Arc::new(crate::permissions::AlwaysApprovePlan));
+        agent.async_tools.enabled = false;
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for (name, arguments) in [("read", r#"{"path":"a"}"#), ("ls", r#"{"path":"."}"#)] {
+            agent.set_provider(Arc::new(AsyncTurnProvider {
+                call: ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+                rounds: Arc::new(AtomicUsize::new(0)),
+                seen: seen.clone(),
+            }));
+            agent.prompt(name).await.unwrap();
+            assert!(
+                seen.lock()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .any(|body| body.contains("[planning] file contents")),
+                "read missing after {name}"
+            );
+        }
+        assert_eq!(agent.request_messages(), *agent.messages.read());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn approved_plan_wipes_planning_from_session() {
         let (mut agent, _, _) = looping_agent(1);
         agent.set_provider(Arc::new(PlanningRepeatingProvider {
@@ -6082,6 +6242,13 @@ mod tests {
         }));
         agent.set_plan_approver(Arc::new(crate::permissions::AlwaysApprovePlan));
         agent.prompt("go").await.unwrap();
+        let history = agent.request_messages();
+        assert!(history.windows(2).any(|pair| {
+            pair[0].role == Role::Assistant
+                && pair[0].content.is_empty()
+                && pair[0].tool_calls.iter().any(|call| call.id == "call_1")
+                && pair[1].tool_call_id.as_deref() == Some("call_1")
+        }));
         assert!(
             agent
                 .request_messages()

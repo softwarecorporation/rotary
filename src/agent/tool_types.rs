@@ -125,6 +125,15 @@ impl ToolResult {
 }
 
 /// Context passed to tool execution — provides workspace root, cancellation, etc.
+///
+/// ```
+/// # #[cfg(not(feature = "script"))]
+/// # {
+/// use rx4::agent::ToolContext;
+/// let ctx = ToolContext { actor_id: "worker".into(), ..ToolContext::new(".") };
+/// assert_eq!(ctx.actor_id, "worker");
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct ToolContext {
     pub workspace_root: std::path::PathBuf,

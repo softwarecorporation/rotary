@@ -249,6 +249,9 @@ impl Agent {
         }
         plan.retain(|_, c| c.from != c.to);
         if apply {
+            if !plan.is_empty() {
+                self.clear_reads();
+            }
             let mut applied: Vec<(&Path, &Change)> = Vec::new();
             if !plan.is_empty() {
                 self.tool_cache.invalidate_all();
@@ -398,6 +401,13 @@ impl ToolContext {
         }
         if before.as_ref().is_some_and(|i| !safe_text(&i.text)) {
             return None;
+        }
+        if source.is_none() {
+            if let (Some(reads), Some(image)) = (super::reads::current(), &before) {
+                if let Err(error) = reads.check_overwrite(full, image.text.as_bytes()) {
+                    return Some(Err(error));
+                }
+            }
         }
         let after = Some(Image {
             text: next.into(),
@@ -653,7 +663,7 @@ mod tests {
                 arguments: serde_json::json!({"path":path,"content":content}).to_string(),
             })
             .collect();
-        for result in agent.execute_tools_sync(&calls, &ctx).await {
+        for result in agent.execute_tools_sync(&calls, &ctx, None).await {
             assert!(!result.is_error, "{}", result.content);
         }
     }
