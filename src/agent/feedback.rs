@@ -167,7 +167,9 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
     let prefix = String::from_utf8_lossy(prefix);
     let mut lines = prefix.lines().map(str::trim);
     if matches!(program, "yarn" | "bun") {
-        return lines.find_map(|line| line.strip_prefix("$ ")).is_some_and(|cmd| runs_check(cmd, script));
+        return lines
+            .find_map(|line| line.strip_prefix("$ "))
+            .is_some_and(|cmd| runs_check(cmd, script));
     }
     // npm and pnpm print the lifecycle name followed by the command they launch.
     while let Some(line) = lines.next() {
@@ -175,7 +177,10 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
             let mut fields = header.split_whitespace();
             let package_or_script = fields.next();
             if package_or_script == Some(script) || fields.next() == Some(script) {
-                return lines.next().and_then(|line| line.strip_prefix("> ")).is_some_and(|cmd| runs_check(cmd, script));
+                return lines
+                    .next()
+                    .and_then(|line| line.strip_prefix("> "))
+                    .is_some_and(|cmd| runs_check(cmd, script));
             }
         }
     }
@@ -184,8 +189,10 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
 
 #[cfg(feature = "builtin-tools")]
 fn runs_check(command: &str, script: &str) -> bool {
-    matches!((script, classify_command(command, None)),
-        ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build)))
+    matches!(
+        (script, classify_command(command, None)),
+        ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build))
+    )
 }
 
 #[cfg(feature = "builtin-tools")]
@@ -199,7 +206,11 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
         return None;
     }
-    let mut words = command.split_whitespace().skip_while(|s| s.starts_with("PATH=") || s.starts_with("npm_config_if_present="));
+    let mut words = command.split_whitespace().skip_while(|s| {
+        matches!(*s, "CI=true" | "CI=1")
+            || s.starts_with("PATH=")
+            || s.starts_with("npm_config_if_present=")
+    });
     let program = words.next()?;
     // A successful compile, collection or dry run says nothing about test execution.
     if words.clone().any(|word| {
@@ -557,6 +568,13 @@ mod tests {
     }
 
     #[test]
+    fn ci_test_failures_are_verification() {
+        for command in ["CI=true bun test", "CI=1 cargo test"] {
+            assert!(matches!(classify(command, 1, "failed"), Some(Kind::Test)));
+        }
+    }
+
+    #[test]
     fn non_running_commands_are_not_verification() {
         for command in [
             "cargo test --no-run",
@@ -606,7 +624,13 @@ mod tests {
 
     #[test]
     fn successful_package_scripts_need_execution_evidence() {
-        for script in ["jest --listTests", "echo ok", "vitest list", "npm test", "pytest --collect-only"] {
+        for script in [
+            "jest --listTests",
+            "echo ok",
+            "vitest list",
+            "npm test",
+            "pytest --collect-only",
+        ] {
             assert!(classify("npm test", 0, &format!("> app@1 test\n> {script}")).is_none());
         }
         for output in [

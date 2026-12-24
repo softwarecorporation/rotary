@@ -470,9 +470,7 @@ impl BackgroundQueue {
         finished
     }
 
-    /// Calls hedged in the current callset that finished while later batches
-    /// ran: their real result replaces the placeholder before anything is
-    /// recorded.
+    /// Calls hedged in the current callset that finished while later batches ran.
     fn reclaim_open(&mut self) -> Vec<(usize, ToolResult)> {
         let mut reclaimed = Vec::new();
         let mut idx = 0;
@@ -503,16 +501,6 @@ impl BackgroundQueue {
             }
         }
         reclaimed
-    }
-
-    /// The callset returned a placeholder to the model; future completions
-    /// are delivered as `<background_result>` messages instead of slots.
-    fn close_open_slots(&mut self) {
-        for pending in &mut self.calls {
-            if let Some(slot) = pending.open_slot.take() {
-                pending.reads = self.inline_reads.remove(&slot);
-            }
-        }
     }
 
     /// Wait for every pending call and return their results. Used when the
@@ -2741,8 +2729,7 @@ impl Agent {
                         .run(tokio::time::timeout(sync_window, task.rx.recv()))
                         .await
                     {
-                        // Window elapsed: leave the task running, hand the
-                        // model a placeholder, queue the call for delivery.
+                        // Leave the task running until the callset settles.
                         Ok(Err(_elapsed)) => None,
                         // Turn cancelled: stop the whole batch. Anything
                         // already queued is aborted when the queue drops.
@@ -2795,10 +2782,6 @@ impl Agent {
                         results[task.idx] = Some(result);
                     }
                     None => {
-                        let placeholder = background_placeholder(&task.call);
-                        self.emit(Event::ToolExecutionEnd(placeholder.clone()));
-                        self.emit(Event::ToolBackgrounded(redact_tool_call(&task.call)));
-                        results[task.idx] = Some(placeholder);
                         background.push(BackgroundCall {
                             call: task.call,
                             reads: None,
@@ -2816,15 +2799,21 @@ impl Agent {
 
         edits.finish(self, &mut results).await;
 
-        // A hedged call may have finished while later batches ran: swap its
-        // placeholder back out for the real result before anything is
-        // recorded, then freeze the remaining slots for message delivery.
-        for (slot, result) in background.reclaim_open() {
-            let mut result = result;
+        // Hosts persist ToolExecutionEnd. Only emit it once the slot is final.
+        for (slot, mut result) in background.reclaim_open() {
             self.spill_tool_result(ctx, &mut result);
+            self.emit(Event::ToolExecutionEnd(result.clone()));
             results[slot] = Some(result);
         }
-        background.close_open_slots();
+        for pending in &mut background.calls {
+            if let Some(slot) = pending.open_slot.take() {
+                pending.reads = background.inline_reads.remove(&slot);
+                let placeholder = background_placeholder(&pending.call);
+                self.emit(Event::ToolExecutionEnd(placeholder.clone()));
+                self.emit(Event::ToolBackgrounded(redact_tool_call(&pending.call)));
+                results[slot] = Some(placeholder);
+            }
+        }
 
         results
             .into_iter()
@@ -4136,10 +4125,10 @@ mod tests {
         agent.async_tools.sync_window = Duration::from_millis(20);
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
-        agent.subscribe(move |event| {
-            if let Event::ToolBackgrounded(_) = event {
-                sink.lock().push("backgrounded".into());
-            }
+        agent.subscribe(move |event| match event {
+            Event::ToolExecutionEnd(result) => sink.lock().push(result.content.clone()),
+            Event::ToolBackgrounded(_) => sink.lock().push("backgrounded".into()),
+            _ => {}
         });
         let ctx = Arc::new(ToolContext::new("."));
         let calls = vec![ToolCall {
@@ -4157,7 +4146,86 @@ mod tests {
             "expected placeholder, got: {}",
             results[0].content
         );
-        assert!(events.lock().contains(&"backgrounded".to_string()));
+        assert_eq!(
+            *events.lock(),
+            [results[0].content.as_str(), "backgrounded"]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tools_reclaimed_read_emits_only_final_result() {
+        // The read cannot finish until the sync window expires and the
+        // serial batch starts. Keep that batch open until the read returns.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let registry = ToolRegistry::new();
+        for (name, effect) in [
+            ("lookup", ToolEffect::Read),
+            ("serial", ToolEffect::Process),
+        ] {
+            let release = release.clone();
+            let finished = finished.clone();
+            registry.register(
+                ToolDefinition::new_boxed(
+                    name,
+                    name,
+                    "{}",
+                    Box::new(move |_, _| {
+                        let release = release.clone();
+                        let finished = finished.clone();
+                        Box::pin(async move {
+                            if name == "lookup" {
+                                release.notified().await;
+                                finished.notify_one();
+                                ToolResult::ok("", "actual read output")
+                            } else {
+                                release.notify_one();
+                                finished.notified().await;
+                                ToolResult::ok("", "serial output")
+                            }
+                        })
+                    }),
+                )
+                .with_effect(effect),
+            );
+        }
+        let mut agent = Agent::new();
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        agent.subscribe(move |event| match event {
+            Event::ToolExecutionEnd(result) => {
+                sink.lock()
+                    .push((result.id.clone(), result.content.clone()));
+            }
+            Event::ToolBackgrounded(_) => panic!("reclaimed calls stay inline"),
+            _ => {}
+        });
+        let calls = ["lookup", "serial"].map(|name| ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        });
+        let ctx = Arc::new(ToolContext::new("."));
+        let mut background = BackgroundQueue::new();
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent.execute_tools(&calls, &ctx, &mut background),
+        )
+        .await
+        .unwrap();
+        assert!(background.is_empty());
+        assert_eq!(results[0].content, "actual read output");
+        let mut events = events.lock();
+        events.sort();
+        assert_eq!(
+            *events,
+            [
+                ("lookup".into(), "actual read output".into()),
+                ("serial".into(), "serial output".into()),
+            ]
+        );
     }
 
     #[cfg(feature = "providers")]

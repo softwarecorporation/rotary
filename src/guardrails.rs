@@ -388,8 +388,12 @@ pub fn reclassify_effect(name: &str, args: &str, registered: ToolEffect) -> Tool
                 let first = cmd.split_whitespace().next().unwrap_or("");
                 // A read-like first word says nothing about a second command,
                 // redirection, shell expansion, or a find/rg subprocess.
-                if matches!(first, "cat" | "ls" | "head" | "tail" | "pwd" | "echo" | "grep")
-                    && cmd.bytes().all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+                if matches!(
+                    first,
+                    "cat" | "ls" | "head" | "tail" | "pwd" | "echo" | "grep"
+                ) && cmd
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
                 {
                     return ToolEffect::Read;
                 }
@@ -866,9 +870,20 @@ mod tests {
 
     #[test]
     fn shell_side_effects_cannot_hedge_past_a_later_check() {
-        for cmd in ["echo ok && slow-generator", "cat x > y", "ls\nbuild", "echo $(build)", "find . -delete", "rg --pre build x"] {
+        for cmd in [
+            "echo ok && slow-generator",
+            "cat x > y",
+            "ls\nbuild",
+            "echo $(build)",
+            "find . -delete",
+            "rg --pre build x",
+        ] {
             let args = serde_json::json!({"command":cmd}).to_string();
-            assert_eq!(reclassify_effect("bash", &args, ToolEffect::Process), ToolEffect::Process, "{cmd}");
+            assert_eq!(
+                reclassify_effect("bash", &args, ToolEffect::Process),
+                ToolEffect::Process,
+                "{cmd}"
+            );
         }
     }
 
