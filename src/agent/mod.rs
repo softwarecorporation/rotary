@@ -1513,7 +1513,9 @@ impl Agent {
         if tokens >= config.trigger_threshold {
             let projection = project_compact(&msgs, &config);
             if projection.step != crate::compaction::ProjectionStep::None {
-                self.clear_reads();
+                if let Some(reads) = &self.reads {
+                    reads.retain_visible(&projection.messages);
+                }
             }
             projection.messages
         } else {
@@ -2964,6 +2966,7 @@ impl Agent {
                     let execute = tools.execute(&resolved_name, ctx, &call.arguments);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     let execute = file_checkpoint::CURRENT.scope(checkpoint, execute);
+                    let reads = reads.map(|tracker| (tracker, call.id.clone()));
                     match reads::ACTIVE.scope(reads, execute).await {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
