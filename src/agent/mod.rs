@@ -1487,15 +1487,6 @@ impl Agent {
                 .as_deref()
                 .map_or(0, crate::compaction::estimate_tokens);
             config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
-            // The newest input can itself exceed keep_recent. Never drop it
-            // or return a tool result without its assistant call.
-            let mut start = msgs.len().saturating_sub(1);
-            while start > 0 && msgs[start].role == Role::Tool {
-                start -= 1;
-            }
-            config.keep_recent = config
-                .keep_recent
-                .max(estimate_messages(&msgs[start..]) + msgs.len() - start);
         }
         if tokens >= config.trigger_threshold {
             project_compact(&msgs, &config).messages
@@ -4211,6 +4202,7 @@ mod tests {
         agent.auto_compact_after = 50;
         for _ in 0..10 {
             agent.record_message(Message::user("x".repeat(100)));
+            agent.record_message(Message::assistant("reply"));
         }
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let received = Arc::clone(&events);
@@ -4649,6 +4641,51 @@ mod tests {
         let pruned = agent.request_messages();
         assert!(estimate_messages(&pruned) + 3500 <= 10_000);
         assert_eq!(pruned.last().unwrap().role, Role::User);
+    }
+
+    #[test]
+    fn request_preserves_oversized_tool_batch_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(1_800));
+        agent.append_message(Message::user("u".repeat(450)));
+        let batch = [
+            Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "x".into(),
+                    name: "noop".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            Message::tool("x", "r".repeat(1_290)),
+        ];
+        for message in &batch {
+            agent.append_message(message.clone());
+        }
+        assert_eq!(agent.request_messages(), batch);
+    }
+
+    #[test]
+    fn request_preserves_oversized_steering_without_output_folding() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.append_message(Message::user("u".repeat(2_200)));
+        agent.append_message(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "x".into(),
+                name: "noop".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        agent.append_message(Message::tool("x", "ok"));
+        let steer = Message::user("q".repeat(900));
+        agent.append_message(steer.clone());
+        assert_eq!(agent.request_messages(), [steer.clone()]);
+        agent.append_message(Message::user("also"));
+        assert_eq!(agent.request_messages(), [steer, Message::user("also")]);
     }
 
     #[test]
