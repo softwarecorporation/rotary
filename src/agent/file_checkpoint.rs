@@ -374,12 +374,13 @@ impl ToolContext {
         if relative != path || !eligible(path) {
             return None;
         }
-        let record = safe_text(next);
+        let safe = safe_text(next);
         let mut lock = turn.pending.lock();
         let Some(changes) = lock.as_mut() else {
             return Some(Err(conflict(path)));
         };
-        if (!record && !changes.contains_key(path)) || !git_visible(&turn.root.path, path) {
+        let record = safe && git_visible(&turn.root.path, path);
+        if !record && !changes.contains_key(path) {
             return None;
         }
         let target = match Target::open(&turn.root, path) {
@@ -413,10 +414,13 @@ impl ToolContext {
             owner: target.owner,
         });
         if before == after {
+            // Even an unchanged rewrite can now be ignored by Git.
+            if !record {
+                changes.remove(path);
+            }
             return Some(Ok(()));
         }
         Some(replace(&turn.root, path, &before, &after).map(|()| {
-            // Only a committed rewrite invalidates the earlier safe image.
             if !record {
                 changes.remove(path);
                 return;
@@ -703,6 +707,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "original");
         assert_eq!(fs::read_to_string(&backups[1]).unwrap(), "modified");
         assert!(agent.take_file_checkpoint_backups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn newly_ignored_rewrite_leaves_only_unrelated_files_undoable() {
+        for next in ["rewritten", "original"] {
+            let (dir, mut agent) = setup();
+            write_turn(
+                &mut agent,
+                &[
+                    ("a", "original"),
+                    ("b", "other"),
+                    (".gitignore", "a\n"),
+                    ("a", next),
+                ],
+            )
+            .await;
+            assert_eq!(agent.undo(1).unwrap(), [Path::new("b")]);
+            assert!(!dir.path().join("b").exists());
+            assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), next);
+            assert_eq!(agent.redo(1).unwrap(), [Path::new("b")]);
+        }
     }
 
     #[tokio::test]

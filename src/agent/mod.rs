@@ -1501,15 +1501,7 @@ impl Agent {
     fn request_messages(&self) -> Vec<Message> {
         let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        let mut config = self.compaction_config();
-        if self.fold_tool_results {
-            let system = self
-                .system_prompt
-                .as_deref()
-                .map_or(0, crate::compaction::estimate_tokens);
-            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
-            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
-        }
+        let config = self.compaction_config();
         if tokens >= config.trigger_threshold {
             let projection = project_compact(&msgs, &config);
             if projection.step != crate::compaction::ProjectionStep::None {
@@ -1752,14 +1744,23 @@ impl Agent {
     }
 
     fn compaction_config(&self) -> CompactionConfig {
-        if self.auto_compact_after == 0 {
+        let mut config = if self.auto_compact_after == 0 {
             let context_window = self.context_window();
             let reserve = context_window / 10;
             CompactionConfig::new(context_window, reserve, reserve)
         } else {
             let reserve = (self.auto_compact_after / 4).max(32);
             CompactionConfig::new(self.auto_compact_after + reserve, reserve, reserve)
+        };
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
         }
+        config
     }
 
     /// Run a prompt through the agent loop.
@@ -1896,20 +1897,6 @@ impl Agent {
                 self.deliver_background_result(&call, &result);
             }
 
-            if iteration > 0 {
-                ctx.cancellation
-                    .canceled()
-                    .map_err(|_| AgentError::Cancelled)?;
-                for text in self.steering.take_pending() {
-                    self.record_message(Message::user(text));
-                }
-            }
-            let mut messages = self.request_messages_with_todo_state();
-            if let Some(reads) = &self.reads {
-                if let Some(warning) = reads.stale_warning().await {
-                    messages.push(Message::user(warning));
-                }
-            }
             let mut base_system =
                 turn::append_active_skills(self.system_prompt.clone(), active_skills.as_deref());
             if self.async_tools.enabled {
@@ -1952,7 +1939,10 @@ impl Agent {
             };
 
             let tool_definitions = self.model_tool_definitions();
-            self.audit_prompt(&messages, &system, &tool_definitions);
+            #[cfg(feature = "providers")]
+            let mut messages = Vec::new();
+            #[cfg(not(feature = "providers"))]
+            let messages = self.request_messages_with_todo_state();
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -1970,20 +1960,42 @@ impl Agent {
                 use crate::provider::StreamEvent;
                 use futures::StreamExt;
                 let mut attempts = 0;
-                let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
-                    self.model_registry
-                        .supports_reasoning_effort_for(provider.id(), &self.model)
-                });
                 'stream_attempt: loop {
                     let result = ctx
                         .cancellation
-                        .run(provider.stream(
-                            &messages,
-                            &system,
-                            &self.model,
-                            &tool_definitions,
-                            reasoning_effort,
-                        ))
+                        .run(async {
+                            // Cancellation can skip this poll entirely. Commit steering only
+                            // here, and reuse the same request for transient retries.
+                            if attempts == 0 {
+                                let warning = match &self.reads {
+                                    Some(reads) => reads.stale_warning().await,
+                                    None => None,
+                                };
+                                if iteration > 0 {
+                                    for text in self.steering.take_pending() {
+                                        self.record_message(Message::user(text));
+                                    }
+                                }
+                                messages = self.request_messages_with_todo_state();
+                                if let Some(warning) = warning {
+                                    messages.push(Message::user(warning));
+                                }
+                                self.audit_prompt(&messages, &system, &tool_definitions);
+                            }
+                            let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
+                                self.model_registry
+                                    .supports_reasoning_effort_for(provider.id(), &self.model)
+                            });
+                            provider
+                                .stream(
+                                    &messages,
+                                    &system,
+                                    &self.model,
+                                    &tool_definitions,
+                                    reasoning_effort,
+                                )
+                                .await
+                        })
                         .await
                         .map_err(|_| AgentError::Cancelled)?;
                     let mut stream = match result {
@@ -2063,7 +2075,8 @@ impl Agent {
 
             #[cfg(not(feature = "providers"))]
             {
-                let _ = (&provider, &messages, &system);
+                self.audit_prompt(&messages, &system, &tool_definitions);
+                let _ = &provider;
                 assistant_content =
                     "[providers feature not enabled — enable with --features providers]"
                         .to_string();
@@ -2276,10 +2289,12 @@ impl Agent {
                     });
                     if !matches!(decision, PlanDecision::Approve) {
                         for call in &tool_calls {
-                            self.record_message(Message::tool(
+                            let result = ToolResult::err(
                                 &call.id,
                                 "Error: tool not run because the plan was not approved.",
-                            ));
+                            );
+                            self.record_message(Message::tool(&result.id, &result.content));
+                            self.emit(Event::ToolExecutionEnd(result));
                         }
                     }
                     match decision {
@@ -2595,6 +2610,7 @@ impl Agent {
                 let tools = Arc::clone(&self.tools);
                 let policy = self.policy.clone();
                 let scope_profile = self.scope_profile.clone();
+                let discovery_scope = self.scope;
                 let approver = self.approver.clone();
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
@@ -2630,6 +2646,7 @@ impl Agent {
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
                         checkpoint,
                         discovery.as_deref(),
+                        discovery_scope,
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2800,6 +2817,7 @@ impl Agent {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.checkpoints.as_ref().and_then(|j| j.active.clone()),
             self.progressive_mcp.as_deref(),
+            self.scope,
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
@@ -2872,6 +2890,7 @@ impl Agent {
             file_checkpoint::Turn,
         >,
         discovery: Option<&progressive_mcp::Discovery>,
+        discovery_scope: Scope,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2935,7 +2954,8 @@ impl Agent {
                 if let Some(discovery) = discovery.filter(|_| {
                     resolved_name == progressive_mcp::NAME && !tools.contains(progressive_mcp::NAME)
                 }) {
-                    let mut result = discovery.run(tools, scope_profile, extra_allowed_tools, call);
+                    let mut result =
+                        discovery.run(tools, discovery_scope, extra_allowed_tools, call);
                     result.content = crate::secrets::Redactor::new().redact(&result.content);
                     return result;
                 }
@@ -4727,6 +4747,25 @@ mod tests {
     }
 
     #[test]
+    fn compaction_reserves_both_host_and_session_system_tokens() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("h".repeat(2_700));
+        let prefix = Message::system("s".repeat(92));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(prefix.clone());
+        agent.append_message(Message::assistant("a".repeat(149)));
+        agent.append_message(latest.clone());
+        let history = agent.projected_history();
+        assert_eq!(estimate_messages(&history), 123);
+        assert_eq!(agent.request_messages(), [prefix, latest]);
+        let result = crate::compaction::compact_messages(&history, &agent.compaction_config());
+        assert_eq!(result.removed_count, 1);
+        assert_eq!(result.remaining_tokens, 63);
+    }
+
+    #[test]
     fn request_preserves_oversized_tool_batch_after_system_reservation() {
         let mut agent = Agent::new();
         agent.auto_compact_after = 1_000;
@@ -4887,6 +4926,37 @@ mod tests {
             .request_messages()
             .iter()
             .any(|m| m.content == "after tools"));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_at_message_start_keeps_unsent_steering() {
+        let (mut agent, _, calls) = looping_agent(1);
+        let cancellation = agent.cancellation_handle();
+        let steering = agent.steering_handle();
+        let starts = AtomicUsize::new(0);
+        agent.subscribe(move |event| {
+            if let Event::MessageStart {
+                role: Role::Assistant,
+            } = event
+            {
+                match starts.fetch_add(1, Ordering::SeqCst) {
+                    0 => steering.push("queued".into()),
+                    1 => cancellation.cancel(),
+                    _ => (),
+                }
+            }
+        });
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.steering_handle().take_pending(), ["queued"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "queued"));
     }
 
     #[cfg(feature = "providers")]
@@ -5283,6 +5353,13 @@ mod tests {
             "wrong approach".into(),
         ))));
         let seen = event_sink(&mut agent);
+        let results = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&results);
+        agent.subscribe(move |event| {
+            if let Event::ToolExecutionEnd(result) = event {
+                sink.lock().push(result.clone());
+            }
+        });
         agent.prompt("go").await.unwrap();
 
         assert_eq!(
@@ -5296,6 +5373,11 @@ mod tests {
         assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert!(history[2].content.starts_with("Error:"));
         assert_eq!(history[3].role, Role::User);
+        let results = results.lock();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        assert_eq!(results[0].id, "call_1");
+        assert_eq!(results[0].content, history[2].content);
         assert!(
             message_texts(&agent)
                 .iter()
