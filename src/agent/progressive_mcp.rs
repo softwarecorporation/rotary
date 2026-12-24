@@ -65,7 +65,7 @@ impl Agent {
         let loaded = discovery.loaded.read();
         let mut definitions = self.tools.filtered_definitions(|name, id| {
             if !qualified(name) {
-                return true;
+                return !name.starts_with("mcp__") || allowed(name);
             }
             if !allowed(name) {
                 return false;
@@ -309,23 +309,33 @@ mod tests {
 
     #[tokio::test]
     async fn host_managed_plan_limits_discovery_on_both_dispatch_paths() {
-        let (mut agent, _) = setup(vec![]);
+        let (mut agent, recorder) = setup(vec![(NAME, json!({}))]);
+        agent.tools.register(ToolDefinition::new_fn(
+            "mcp__status",
+            "Status",
+            "{}",
+            |_, _| Box::pin(async { ToolResult::ok("id", "status") }),
+        ));
         agent.scope = Scope::Plan;
         agent.allow_extra_tools([NAME, TARGET]);
         agent.set_progressive_mcp(true);
+        agent.prompt("search").await.unwrap();
+        assert_eq!(
+            names(&recorder.requests.lock()[0].0),
+            [NAME, "read", "write"]
+        );
+        let search: Value = serde_json::from_str(&recorder.requests.lock()[1].1).unwrap();
+        assert_eq!(
+            search["tools"],
+            json!([{"name":TARGET,"description":"Resolve incidents"}])
+        );
+
         let ctx = Arc::new(agent.tool_context());
         let discover = |args: Value| ToolCall {
             id: "discover".into(),
             name: NAME.into(),
             arguments: args.to_string(),
         };
-        let results = agent.execute_tools_sync(&[discover(json!({}))], &ctx).await;
-        let search: Value = serde_json::from_str(&results[0].content).unwrap();
-        assert_eq!(
-            search["tools"],
-            json!([{"name":TARGET,"description":"Resolve incidents"}])
-        );
-
         let forbidden = discover(json!({"load":["mcp__docs__item000"]}));
         assert!(agent.execute_single_tool(&forbidden, &ctx).await.1.is_error);
         let allowed = discover(json!({"load":[TARGET]}));
@@ -422,6 +432,31 @@ mod tests {
         assert!(requests[1].1.contains("denied by policy"));
         assert!(requests[2].1.contains("executed"));
         assert_eq!(names(&requests[0].0), [TARGET, "read", "write"]);
+    }
+
+    #[tokio::test]
+    async fn discovery_approval_denial_restores_eager_schemas() {
+        struct TicketsOnly;
+        impl crate::permissions::Approver for TicketsOnly {
+            fn approve(&self, call: &ToolCall) -> Decision {
+                if call.name == TARGET {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            }
+        }
+
+        let (mut agent, recorder) = setup(vec![(NAME, json!({})), (TARGET, json!({}))]);
+        agent.set_policy(Policy::workspace_write());
+        agent.set_approver(Arc::new(TicketsOnly));
+        agent.set_progressive_mcp(true);
+        agent.prompt("check ticket").await.unwrap();
+        let requests = recorder.requests.lock();
+        assert_eq!(names(&requests[0].0), [NAME, "read", "write"]);
+        assert!(requests[1].1.contains("denied by policy"));
+        assert_eq!(requests[1].0, agent.tools.definitions());
+        assert!(requests[2].1.contains("executed"));
     }
 
     #[tokio::test]
