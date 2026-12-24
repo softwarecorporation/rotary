@@ -205,6 +205,54 @@ impl RavenArchive {
     }
 }
 
+/// Preserve complete read results (including edit anchors), call IDs and the last
+/// two tool batches. Only the request copy changes, never the session or archive.
+pub(crate) fn fold_old_outputs(messages: &mut [Message]) {
+    let Some((end, _)) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .nth(1)
+    else {
+        return;
+    };
+    let mut remaining = &mut messages[..end];
+    while let Some((message, tail)) = remaining.split_first_mut() {
+        if message.role == Role::Assistant {
+            for result in tail.iter_mut().take_while(|m| m.role == Role::Tool) {
+                if result.content.len() < 2048
+                    || !message.tool_calls.iter().any(|call| {
+                        Some(&call.id) == result.tool_call_id.as_ref()
+                            && matches!(
+                                crate::agent::normalize_tool_name(&call.name),
+                                "bash" | "grep" | "find" | "ls"
+                            )
+                    })
+                {
+                    continue;
+                }
+                let text = &result.content;
+                let mut start = 384;
+                let mut end = text.len() - 768;
+                while !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                result.content = format!(
+                    "{}\n[{} bytes omitted from old tool output]\n{}",
+                    &text[..start],
+                    end - start,
+                    &text[end..]
+                );
+            }
+        }
+        remaining = tail;
+    }
+}
+
 fn system_prefix_end(messages: &[Message]) -> usize {
     messages
         .iter()
@@ -212,19 +260,46 @@ fn system_prefix_end(messages: &[Message]) -> usize {
         .unwrap_or(messages.len())
 }
 
+// Never separate tool results from their call, or split pending user inputs.
+fn group_start(messages: &[Message], system_end: usize, end: usize) -> usize {
+    let mut start = end.saturating_sub(1).max(system_end);
+    while start > system_end && messages[start].role == Role::Tool {
+        start -= 1;
+    }
+    while end == messages.len()
+        && start > system_end
+        && messages[start].role == Role::User
+        && messages[start - 1].role == Role::User
+    {
+        start -= 1;
+    }
+    start
+}
+
 fn prune_window(messages: &[Message], config: &CompactionConfig) -> (usize, usize) {
     let system_end = system_prefix_end(messages);
-    let mut preserved_tokens = 0usize;
-    let mut tail_start = messages.len();
-    for i in (system_end..messages.len()).rev() {
-        let cost = estimate_messages(std::slice::from_ref(&messages[i]));
-        if preserved_tokens + cost > config.keep_recent {
+    // An explicitly over-threshold window leaves extra turns for the fold pass.
+    let tail_budget = if config.keep_recent > config.trigger_threshold {
+        config.keep_recent
+    } else {
+        let prefix_tokens = estimate_messages(&messages[..system_end]);
+        config
+            .keep_recent
+            .min(config.trigger_threshold.saturating_sub(prefix_tokens))
+    };
+    // The newest group survives even when it exceeds the entire budget.
+    let mut tail_start = group_start(messages, system_end, messages.len());
+    let mut preserved_tokens = estimate_messages(&messages[tail_start..]);
+    while tail_start > system_end {
+        let start = group_start(messages, system_end, tail_start);
+        let cost = estimate_messages(&messages[start..tail_start]);
+        if preserved_tokens + cost > tail_budget {
             break;
         }
         preserved_tokens += cost;
-        tail_start = i;
+        tail_start = start;
     }
-    (system_end, tail_start.max(system_end))
+    (system_end, tail_start)
 }
 
 /// Prune oldest non-prefix turns. Session itself stays append-only; this is a projection.
@@ -268,15 +343,15 @@ fn fold_projected(pruned: ProjectionResult, config: &CompactionConfig) -> Projec
         return pruned;
     }
     let system_end = system_prefix_end(&pruned.messages);
-    let foldable_end = pruned.messages.len().saturating_sub(1).max(system_end);
-    if system_end >= pruned.messages.len() || foldable_end <= system_end {
+    let foldable_end = group_start(&pruned.messages, system_end, pruned.messages.len());
+    if foldable_end == system_end {
         return pruned;
     }
     let folded = pruned.messages[system_end..foldable_end].to_vec();
     let summary = summarize_removed(&folded);
     let mut archived = pruned.archived;
     archived.extend(folded);
-    let mut messages = Vec::with_capacity(system_end + 2);
+    let mut messages = Vec::with_capacity(system_end + 1 + pruned.messages.len() - foldable_end);
     messages.extend_from_slice(&pruned.messages[..system_end]);
     if !summary.is_empty() {
         messages.push(Message::system(format!("[context compacted] {summary}")));
@@ -320,24 +395,8 @@ pub fn compact_messages(messages: &[Message], config: &CompactionConfig) -> Comp
         };
     }
 
-    let system_end = messages
-        .iter()
-        .position(|m| m.role != Role::System)
-        .unwrap_or(messages.len());
-
-    let mut preserved_tokens = 0usize;
-    let mut tail_start = messages.len();
-    for i in (system_end..messages.len()).rev() {
-        let cost = estimate_messages(std::slice::from_ref(&messages[i]));
-        if preserved_tokens + cost > config.keep_recent {
-            break;
-        }
-        preserved_tokens += cost;
-        tail_start = i;
-    }
-
-    let removable_end = tail_start.max(system_end);
-    let removed = &messages[system_end..removable_end];
+    let (system_end, tail_start) = prune_window(messages, config);
+    let removed = &messages[system_end..tail_start];
     let removed_tokens = estimate_messages(removed);
 
     let summary = summarize_removed(removed);
@@ -373,23 +432,8 @@ pub fn apply_compaction(
         return result;
     }
 
-    let system_end = messages
-        .iter()
-        .position(|m| m.role != Role::System)
-        .unwrap_or(messages.len());
-
-    let mut preserved_tokens = 0usize;
-    let mut tail_start = messages.len();
-    for i in (system_end..messages.len()).rev() {
-        let cost = estimate_messages(std::slice::from_ref(&messages[i]));
-        if preserved_tokens + cost > config.keep_recent {
-            break;
-        }
-        preserved_tokens += cost;
-        tail_start = i;
-    }
-
-    let tail: Vec<Message> = messages[tail_start..].to_vec();
+    let system_end = system_prefix_end(messages);
+    let tail = messages.split_off(system_end + result.removed_count);
     messages.truncate(system_end);
     if !result.summary.is_empty() {
         messages.push(Message::system(format!(
@@ -861,6 +905,34 @@ mod tests {
         assert_eq!(before.bytes, after.bytes);
         assert_eq!(before.digest, after.digest);
         assert_eq!(pruned.prefix.bytes, before.bytes);
+    }
+
+    #[test]
+    fn prune_and_fold_keep_steering_and_archive_whole_tool_batches() {
+        let messages = vec![
+            Message::user("old".repeat(200)),
+            Message::assistant_with_tools(
+                "",
+                ["a", "b"]
+                    .map(|id| crate::ToolCall {
+                        id: id.into(),
+                        name: "noop".into(),
+                        arguments: "{}".into(),
+                    })
+                    .into(),
+            ),
+            Message::tool("a", "ok"),
+            Message::tool("b", "ok"),
+            Message::user("first"),
+            Message::user("second"),
+        ];
+        // A partial batch fits at 40; the whole batch fits at 80 but needs folding.
+        for (budget, step) in [(40, ProjectionStep::Prune), (80, ProjectionStep::Fold)] {
+            let result = project_compact(&messages, &CompactionConfig::new(30, 5, budget));
+            assert_eq!(result.step, step);
+            assert_eq!(result.archived, messages[..4]);
+            assert!(result.messages.ends_with(&messages[4..]));
+        }
     }
 
     #[test]

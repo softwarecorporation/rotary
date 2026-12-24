@@ -591,6 +591,8 @@ pub struct Agent {
     subagent_provider: Option<Arc<dyn Provider>>,
     pub max_tool_iterations: usize,
     pub auto_compact_after: usize,
+    /// Shorten old command and search output in provider requests under pressure.
+    pub fold_tool_results: bool,
     /// Opt-in session todo engine. `None` preserves the historical builtin tool.
     /// When enabled, each provider request receives a fresh, transient todo
     /// snapshot without adding it to the durable message history.
@@ -699,6 +701,7 @@ impl Agent {
             subagent_provider: None,
             max_tool_iterations: 50,
             auto_compact_after: 0,
+            fold_tool_results: false,
             todo_config: None,
             todo_state: Arc::new(RwLock::new(TodoState::default())),
             hashline_sight: Arc::new(RwLock::new(crate::hashline::HashlineSight::new())),
@@ -1431,11 +1434,27 @@ impl Agent {
         self.messages.write().push(message);
     }
 
+    fn projected_history(&self) -> Vec<Message> {
+        let mut msgs = self.session.read().provider_messages();
+        if self.fold_tool_results {
+            let threshold = self.auto_compact_threshold();
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            if estimate_messages(&msgs) + system >= threshold - threshold / 4 {
+                crate::compaction::fold_old_outputs(&mut msgs);
+            }
+        }
+        msgs
+    }
+
     fn request_messages(&self) -> Vec<Message> {
-        let msgs = self.session.read().provider_messages();
+        let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        if tokens >= self.auto_compact_threshold() {
-            project_compact(&msgs, &self.compaction_config()).messages
+        let config = self.compaction_config();
+        if tokens >= config.trigger_threshold {
+            project_compact(&msgs, &config).messages
         } else {
             msgs
         }
@@ -1658,14 +1677,23 @@ impl Agent {
     }
 
     fn compaction_config(&self) -> CompactionConfig {
-        if self.auto_compact_after == 0 {
+        let mut config = if self.auto_compact_after == 0 {
             let context_window = self.context_window();
             let reserve = context_window / 10;
             CompactionConfig::new(context_window, reserve, reserve)
         } else {
             let reserve = (self.auto_compact_after / 4).max(32);
             CompactionConfig::new(self.auto_compact_after + reserve, reserve, reserve)
+        };
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
         }
+        config
     }
 
     /// Run a prompt through the agent loop.
@@ -1725,7 +1753,15 @@ impl Agent {
             context_window,
             auto_compact_at,
         });
-        if tokens >= auto_compact_at {
+        if tokens >= auto_compact_at
+            && (!self.fold_tool_results
+                || estimate_messages(&self.projected_history())
+                    + self
+                        .system_prompt
+                        .as_deref()
+                        .map_or(0, crate::compaction::estimate_tokens)
+                    >= auto_compact_at)
+        {
             self.compact("auto-compact before prompt");
         }
 
@@ -4137,6 +4173,7 @@ mod tests {
         agent.auto_compact_after = 50;
         for _ in 0..10 {
             agent.record_message(Message::user("x".repeat(100)));
+            agent.record_message(Message::assistant("reply"));
         }
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let received = Arc::clone(&events);
@@ -4525,6 +4562,133 @@ mod tests {
         assert!(agent.messages.read().is_empty());
         assert_eq!(agent.message_count(), 0);
         assert!(agent.request_messages().is_empty());
+    }
+
+    #[test]
+    fn fold_only_old_search_results_in_requests_under_pressure() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 6_000;
+        agent.append_message(Message::system("preserve"));
+        let output = "語".repeat(4_000);
+        for (id, name) in [
+            ("old", "code_intel"),
+            ("file", "read"),
+            ("recent", "bash"),
+            ("new", "ls"),
+        ] {
+            agent.append_message(Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            agent.append_message(Message::tool(
+                id,
+                if id == "old" {
+                    &output
+                } else {
+                    &output[..3000]
+                },
+            ));
+        }
+        let original = agent.session.read().provider_messages();
+        assert_eq!(agent.projected_history(), original);
+        agent.fold_tool_results = true;
+        let request = agent.request_messages();
+        assert_eq!(request[..2], original[..2]);
+        assert_eq!(request[2].tool_call_id.as_deref(), Some("old"));
+        assert!(request[2].content.contains("omitted"));
+        assert_eq!(request[3..], original[3..]);
+        assert_eq!(agent.session.read().provider_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.set_system_prompt("a".repeat(10_500));
+        assert_eq!(agent.request_messages(), request);
+        agent.auto_compact_after = 100_000;
+        assert_eq!(agent.request_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.append_message(Message::user("q".repeat(10_000)));
+        let pruned = agent.request_messages();
+        assert!(estimate_messages(&pruned) + 3500 <= 10_000);
+        assert_eq!(pruned.last().unwrap().role, Role::User);
+    }
+
+    #[test]
+    fn request_caps_recent_history_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(2_700));
+        agent.append_message(Message::assistant("a".repeat(500)));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(latest.clone());
+        assert_eq!(estimate_messages(&agent.projected_history()), 200);
+        assert_eq!(agent.request_messages(), [latest]);
+    }
+
+    #[test]
+    fn compaction_reserves_both_host_and_session_system_tokens() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("h".repeat(2_700));
+        let prefix = Message::system("s".repeat(92));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(prefix.clone());
+        agent.append_message(Message::assistant("a".repeat(149)));
+        agent.append_message(latest.clone());
+        let history = agent.projected_history();
+        assert_eq!(estimate_messages(&history), 123);
+        assert_eq!(agent.request_messages(), [prefix, latest]);
+        let result = crate::compaction::compact_messages(&history, &agent.compaction_config());
+        assert_eq!(result.removed_count, 1);
+        assert_eq!(result.remaining_tokens, 63);
+    }
+
+    #[test]
+    fn request_preserves_oversized_tool_batch_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(1_800));
+        agent.append_message(Message::user("u".repeat(450)));
+        let batch = [
+            Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "x".into(),
+                    name: "noop".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            Message::tool("x", "r".repeat(1_290)),
+        ];
+        for message in &batch {
+            agent.append_message(message.clone());
+        }
+        assert_eq!(agent.request_messages(), batch);
+    }
+
+    #[test]
+    fn request_preserves_oversized_steering_without_output_folding() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.append_message(Message::user("u".repeat(2_200)));
+        agent.append_message(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "x".into(),
+                name: "noop".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        agent.append_message(Message::tool("x", "ok"));
+        let steer = Message::user("q".repeat(900));
+        agent.append_message(steer.clone());
+        assert_eq!(agent.request_messages(), std::slice::from_ref(&steer));
+        agent.append_message(Message::user("also"));
+        assert_eq!(agent.request_messages(), [steer, Message::user("also")]);
     }
 
     #[test]
