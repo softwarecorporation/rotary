@@ -10,6 +10,22 @@ mod tool_types;
 mod turn;
 pub use tool_types::*;
 
+/// Input waiting for the next provider round. The host owns fallback delivery
+/// when a prompt finishes without another model request.
+#[derive(Clone, Default)]
+pub struct SteeringHandle(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl SteeringHandle {
+    pub fn push(&self, text: String) {
+        let safe = crate::secrets::Redactor::new().redact(&text);
+        self.0.lock().push(safe);
+    }
+
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
 use crate::compaction::{
     apply_compaction_result, compact_messages_semantically, estimate_messages, project_compact,
     CompactionConfig, CompactionResult, RavenArchive,
@@ -631,6 +647,7 @@ pub struct Agent {
     #[cfg(feature = "personality")]
     pub personality: Option<crate::personality::Personality>,
     turn_cancellation: CancellationHandle,
+    steering: SteeringHandle,
     subagent_manager: crate::subagent::SubagentManager,
     subagent_parent_id: Option<String>,
     subagent_manager_attached: bool,
@@ -725,6 +742,7 @@ impl Agent {
             #[cfg(feature = "personality")]
             personality: None,
             turn_cancellation: CancellationHandle::new(),
+            steering: SteeringHandle::default(),
             subagent_manager: crate::subagent::SubagentManager::new(),
             subagent_parent_id: None,
             subagent_manager_attached: false,
@@ -1457,6 +1475,12 @@ impl Agent {
         self.cassette_replay = true;
     }
 
+    /// Queue steering without interrupting an assistant/tool-result pair. After
+    /// `prompt` returns, collect any unsent text before starting the next turn.
+    pub fn steering_handle(&self) -> SteeringHandle {
+        self.steering.clone()
+    }
+
     pub fn session_handle(&self) -> Arc<RwLock<crate::session::Session>> {
         Arc::clone(&self.session)
     }
@@ -1570,6 +1594,7 @@ impl Agent {
 
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
+        self.steering.take_pending();
         self.messages.write().clear();
         self.session.write().clear();
     }
@@ -1778,6 +1803,11 @@ impl Agent {
                 self.deliver_background_result(&call, &result);
             }
 
+            if iteration > 0 {
+                for text in self.steering.take_pending() {
+                    self.record_message(Message::user(text));
+                }
+            }
             let messages = self.request_messages_with_todo_state();
             let mut base_system =
                 turn::append_active_skills(self.system_prompt.clone(), active_skills.as_deref());
@@ -4504,6 +4534,7 @@ mod tests {
     struct SteeringProvider {
         session: Arc<RwLock<crate::session::Session>>,
         live: Arc<RwLock<Vec<Message>>>,
+        steering: SteeringHandle,
         calls: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
     }
 
@@ -4536,6 +4567,7 @@ mod tests {
                 let steer = Message::user("steer");
                 self.session.write().append_message(&steer);
                 self.live.write().push(steer);
+                self.steering.push("after tools".into());
                 Ok(Box::new(futures::stream::iter([
                     Ok(crate::provider::StreamEvent::ToolCall(ToolCall {
                         id: "call_1".into(),
@@ -4545,6 +4577,7 @@ mod tests {
                     Ok(crate::provider::StreamEvent::Done),
                 ])))
             } else {
+                self.steering.push("next prompt".into());
                 Ok(Box::new(futures::stream::iter([Ok(
                     crate::provider::StreamEvent::Done,
                 )])))
@@ -4572,12 +4605,15 @@ mod tests {
         agent.set_provider(Arc::new(SteeringProvider {
             session: agent.session_handle(),
             live: agent.messages_handle(),
+            steering: agent.steering_handle(),
             calls: Arc::clone(&calls),
         }));
         agent.prompt("hello").await.unwrap();
         let calls = calls.lock();
         assert!(calls.len() >= 2, "expected a second tool iteration");
         assert!(!calls[0].iter().any(|c| c == "steer"));
+        assert!(calls[1].ends_with(&["ok".into(), "after tools".into()]));
+        assert_eq!(agent.steering_handle().take_pending(), ["next prompt"]);
         assert!(
             calls[1].iter().any(|c| c == "steer"),
             "mid-turn append_message not observed on the next iteration: {:?}",
