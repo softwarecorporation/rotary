@@ -644,6 +644,104 @@ mod tests {
         assert!(result.content.contains("timed out"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_inspection_retry_is_local_to_each_command() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let attempts = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let observed = attempts.clone();
+        control.set_inspector(move |pid| {
+            let mut counts = observed.lock();
+            let count = counts.entry(pid).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                Err("transient inspection failure".into())
+            } else {
+                Ok(true)
+            }
+        });
+        control.set_bash_inspection_retry_handler(|_| panic!("transient failure reported"));
+        let run = || fs::exec_bash(ctx.clone(), r#"{"command":"echo x >> runs"}"#.into());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(!run().await.is_error);
+            assert!(!run().await.is_error);
+            let (a, b) = tokio::join!(run(), run());
+            assert!(!a.is_error && !b.is_error);
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.lock().len(), 4);
+        assert!(attempts.lock().values().all(|&n| n == 2));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("runs")).unwrap(),
+            "x\nx\nx\nx\n"
+        );
+        assert_eq!(control.signal_count(), 0);
+        assert!(control.error().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_persistent_failures_report_once_and_keep_each_group_until_recovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let ready = recovered.clone();
+        let (tx, mut inspected) = tokio::sync::mpsc::unbounded_channel();
+        control.set_inspector(move |pid| {
+            let settled = ready.load(Ordering::SeqCst);
+            tx.send(pid).unwrap();
+            if settled {
+                Ok(true)
+            } else {
+                Err(format!("failed sk-{}", "a".repeat(32)))
+            }
+        });
+        let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        control.set_bash_inspection_retry_handler(move |error| tx.send(error).unwrap());
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            tasks.spawn(fs::exec_bash(
+                ctx.clone(),
+                r#"{"command":"echo x >> runs; sleep 10 | cat","timeout":1}"#.into(),
+            ));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            for _ in 0..2 {
+                assert_eq!(reports.recv().await.unwrap(), "failed [REDACTED:api-key]");
+            }
+            let mut counts = std::collections::HashMap::new();
+            for _ in 0..4 {
+                *counts.entry(inspected.recv().await.unwrap()).or_insert(0) += 1;
+            }
+            assert_eq!(counts.len(), 2);
+            assert!(counts.values().all(|&n| n == 2));
+            assert!(tasks.try_join_next().is_none());
+            control.retry();
+            inspected.recv().await.unwrap();
+            recovered.store(true, Ordering::SeqCst);
+            for _ in 0..2 {
+                assert!(control.error().is_some());
+                control.retry();
+                let result = tasks.join_next().await.unwrap().unwrap();
+                assert_eq!(result.content, "command timed out after 1s");
+            }
+        })
+        .await
+        .unwrap();
+        assert!(reports.try_recv().is_err());
+        assert!(control.error().is_none());
+        assert_eq!(control.signal_count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("runs")).unwrap(),
+            "x\nx\n"
+        );
+    }
+
     #[tokio::test]
     async fn test_bash_cancellation() {
         let source = cancellation_token::CancellationTokenSource::new();

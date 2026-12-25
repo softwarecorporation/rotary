@@ -368,6 +368,7 @@ impl ExecRegistry {
 }
 
 type SettlementUnknownCallback = Arc<dyn Fn() + Send + Sync>;
+type BashInspectionHandler = Arc<dyn Fn(String) + Send + Sync>;
 #[cfg(test)]
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
 
@@ -378,6 +379,9 @@ pub struct ProcessSettlementControl {
     error: Mutex<Option<String>>,
     retry: tokio::sync::Notify,
     on_unknown: Mutex<Option<SettlementUnknownCallback>>,
+    pub(super) bash_inspection_handler: Mutex<Option<BashInspectionHandler>>,
+    // A sibling finishing must not clear another command's explicit recovery gate.
+    pub(super) bash_errors: Mutex<HashMap<u32, String>>,
     #[cfg(test)]
     inspector: Mutex<Option<SettlementInspector>>,
     #[cfg(test)]
@@ -385,11 +389,24 @@ pub struct ProcessSettlementControl {
 }
 
 impl ProcessSettlementControl {
+    /// Opt subsequent bash commands into one local inspection retry. If still
+    /// uncertain, call the handler once with a redacted error and await `retry()`.
+    /// The handler runs inline and should not block.
+    pub fn set_bash_inspection_retry_handler(
+        &self,
+        callback: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        *self.bash_inspection_handler.lock() = Some(Arc::new(callback));
+    }
+
     pub fn error(&self) -> Option<String> {
-        self.error.lock().clone()
+        self.error
+            .lock()
+            .clone()
+            .or_else(|| self.bash_errors.lock().values().next().cloned())
     }
     pub fn retry(&self) {
-        if self.error.lock().is_some() {
+        if self.error().is_some() {
             self.retry.notify_one();
         }
     }

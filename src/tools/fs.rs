@@ -451,9 +451,14 @@ async fn wait_and_drain(
         };
     // Pipes closing does not prove that a redirected descendant has stopped.
     // Never reap the direct child before the owned group is proved stopped.
-    let mut group = crate::tools::exec::OwnedProcessGroup::new(
-        child.id().ok_or("direct child ownership unavailable")?,
-    );
+    let pid = child.id().ok_or("direct child ownership unavailable")?;
+    let mut group = crate::tools::exec::OwnedProcessGroup::new(pid);
+    let mut handler = ctx
+        .process_settlement
+        .bash_inspection_handler
+        .lock()
+        .clone();
+    let mut retried = false;
     loop {
         if stop_reason.is_none() {
             if ctx.cancellation.is_canceled() {
@@ -462,9 +467,6 @@ async fn wait_and_drain(
                 stop_reason = Some(format!("command timed out after {}s", timeout.as_secs()));
             }
         }
-        let retry = ctx.process_settlement.retry_notice();
-        tokio::pin!(retry);
-        retry.as_mut().enable();
         let control = Arc::clone(&ctx.process_settlement);
         let stopping = stop_reason.is_some();
         // Await each bounded helper completely; cancellation must not detach a
@@ -483,7 +485,11 @@ async fn wait_and_drain(
                 group = owned;
                 match result {
                     Ok(true) => {
-                        ctx.process_settlement.clear();
+                        if retried {
+                            ctx.process_settlement.bash_errors.lock().remove(&pid);
+                        } else {
+                            ctx.process_settlement.clear();
+                        }
                         break;
                     }
                     Ok(false) => {
@@ -493,7 +499,26 @@ async fn wait_and_drain(
                             .await;
                     }
                     Err(error) => {
-                        ctx.process_settlement.record_unknown(error);
+                        if !retried && handler.is_some() {
+                            // Keep the same unreaped child and the group's signal history.
+                            retried = true;
+                            continue;
+                        }
+                        let retry = ctx.process_settlement.retry_notice();
+                        tokio::pin!(retry);
+                        retry.as_mut().enable();
+                        if retried {
+                            let error = crate::secrets::Redactor::new().redact(&error);
+                            ctx.process_settlement
+                                .bash_errors
+                                .lock()
+                                .insert(pid, error.clone());
+                            if let Some(report) = handler.take() {
+                                report(error);
+                            }
+                        } else {
+                            ctx.process_settlement.record_unknown(error);
+                        }
                         retry.await;
                     }
                 }
