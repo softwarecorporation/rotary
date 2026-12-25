@@ -12,9 +12,8 @@ pub(crate) fn create_runtime_dir(root: &Path, dir: &Path) -> std::io::Result<()>
     {
         path.push(component);
         match std::fs::create_dir(&path) {
-            Ok(()) => (),
+            Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir() => {
-                ()
             }
             Err(e) => return Err(e),
         }
