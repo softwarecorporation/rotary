@@ -740,7 +740,7 @@ mod tests {
         };
         assert_eq!(summary(&failed[0])["exit_code"], 101);
         let overlay = |a: &Agent| {
-            a.request_messages_with_todo_state()
+            a.request_messages_with_todo_state(&mut None)
                 .last()
                 .unwrap()
                 .content
@@ -850,6 +850,6 @@ mod tests {
             .await;
         assert!(overlay(&runner).contains("\"stale\""));
         resumed.clear_messages();
-        assert!(resumed.request_messages_with_todo_state().is_empty());
+        assert!(resumed.request_messages_with_todo_state(&mut None).is_empty());
     }
 }

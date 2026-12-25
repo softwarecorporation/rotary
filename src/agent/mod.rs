@@ -1555,22 +1555,29 @@ impl Agent {
         messages
     }
 
-    /// Add request-only engine state as a suffix of a cloned transcript.
-    ///
-    /// The durable system and conversation prefix remains cacheable, and the
-    /// overlay never enters the session.
-    fn request_messages_with_todo_state(&self) -> Vec<Message> {
+    /// Keep unchanged todo state at its first request boundary within this turn.
+    /// Moving it past each tool result defeats append-only provider caching.
+    fn request_messages_with_todo_state(
+        &self,
+        anchor: &mut Option<(usize, String)>,
+    ) -> Vec<Message> {
         let mut messages = self.request_messages();
-        self.append_verification_state(&mut messages);
-        if self.todo_config.is_none() {
-            return messages;
+        if self.todo_config.is_some() {
+            let state = serde_json::to_string(&*self.todo_state.read()).unwrap_or_default();
+            let overlay = format!(
+                "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
+            );
+            // Re-anchor after steering or a changed projection. Never split tool results.
+            let index = match anchor {
+                Some((i, previous)) if *previous == state
+                    && messages.get(*i).is_some_and(|m| m.role == Role::Assistant)
+                    && !messages[*i..].iter().any(|m| m.role == Role::User) => *i,
+                _ => messages.len(),
+            };
+            *anchor = Some((index, state));
+            messages.insert(index, Message::user(overlay));
         }
-        let state = self.todo_state.read();
-        let state = serde_json::to_string(&*state).unwrap_or_default();
-        let overlay = format!(
-            "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
-        );
-        messages.push(Message::user(overlay));
+        self.append_verification_state(&mut messages);
         messages
     }
 
@@ -1929,6 +1936,7 @@ impl Agent {
         // Backgrounded tool calls for this turn. Dropped (aborted) on early
         // error paths; drained before the turn completes.
         let mut background = BackgroundQueue::new();
+        let mut todo_anchor = None;
 
         for iteration in 0..self.max_tool_iterations {
             if let Some(reason) = self.check_budget() {
@@ -1990,7 +1998,7 @@ impl Agent {
             #[cfg(feature = "providers")]
             let mut messages = Vec::new();
             #[cfg(not(feature = "providers"))]
-            let messages = self.request_messages_with_todo_state();
+            let messages = self.request_messages_with_todo_state(&mut todo_anchor);
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -2038,7 +2046,7 @@ impl Agent {
                                         }
                                     }
                                 }
-                                messages = self.request_messages_with_todo_state();
+                                messages = self.request_messages_with_todo_state(&mut todo_anchor);
                                 if let Some(warning) = warning {
                                     messages.push(Message::user(warning));
                                 }
@@ -5580,6 +5588,24 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn unchanged_todos_preserve_the_provider_prefix_across_tool_calls() {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut agent = Agent::new();
+        agent.set_todo_config(TodoConfig::default());
+        // No todo tool is registered, so the rejected call leaves the state unchanged.
+        agent.set_provider(Arc::new(TodoOverlayProvider {
+            requests: Arc::clone(&requests),
+        }));
+        agent.prompt("finish the task").await.unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].last().unwrap().content.starts_with("<engine_todo_state>"));
+        assert!(requests[1].starts_with(&requests[0]));
+        assert_eq!(requests[1].last().unwrap().role, Role::Tool);
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn todo_state_is_fresh_for_each_provider_request_without_persisting_overlay() {
         let registry = ToolRegistry::new();
         crate::tools::register_builtin_tools(&registry);
@@ -6877,7 +6903,7 @@ mod tests {
         };
         assert!(!agent.execute_tools_sync(&[search], &ctx, None).await[0].is_error);
         assert!(agent
-            .request_messages_with_todo_state()
+            .request_messages_with_todo_state(&mut None)
             .iter()
             .any(|m| m.content.contains(r#""freshness":"fresh""#)));
         std::fs::write(file, "new").unwrap();
