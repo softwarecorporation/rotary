@@ -1,6 +1,31 @@
 use crate::agent::ToolContext;
 use std::path::{Path, PathBuf};
 
+/// Keep generated files out of `git add -A` without hiding project-owned `.rx4` files.
+pub(crate) fn create_runtime_dir(root: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let mut path = root.canonicalize()?;
+    for component in dir
+        .strip_prefix(root)
+        .map_err(|_| ErrorKind::InvalidInput)?
+    {
+        path.push(component);
+        match std::fs::create_dir(&path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir() => {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match std::fs::File::create_new(path.join(".gitignore")) {
+        Ok(mut file) => file.write_all(b"*\n"),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn parse_str_field(args: &str, field: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(args).ok()?;
     v.get(field)?.as_str().map(|s| s.to_string())

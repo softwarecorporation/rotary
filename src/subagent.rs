@@ -1297,7 +1297,7 @@ impl SubagentManager {
         let repo = git_output(parent_workspace, &["rev-parse", "--show-toplevel"])?;
         let repo = PathBuf::from(repo.trim());
         let worktrees_dir = repo.join(".rx4").join("worktrees");
-        std::fs::create_dir_all(&worktrees_dir)
+        crate::tools::common::create_runtime_dir(&repo, &worktrees_dir)
             .map_err(|e| SubagentError::GitError(format!("create worktrees dir: {e}")))?;
         let path = worktrees_dir.join(id);
         git_status(
@@ -2734,6 +2734,12 @@ mod tests {
         let worktree = handle.worktree_path().expect("worktree");
         assert!(worktree.exists());
         assert!(worktree.join(".git").exists());
+        std::fs::write(tmp.path().join(".rx4/project.toml"), "").unwrap();
+        git_status(tmp.path(), &["add", "-A"]).unwrap();
+        assert_eq!(
+            git_output(tmp.path(), &["diff", "--cached", "--name-only"]).unwrap(),
+            ".rx4/project.toml\n"
+        );
         mgr.cleanup(handle.id()).expect("cleanup");
         assert!(!worktree.exists());
         assert!(handle.worktree_path().is_none());

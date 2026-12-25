@@ -36,8 +36,8 @@ impl ContextArtifactStore {
         let session_id = self.session.read().id.clone();
         crate::tools::common::validate_identifier(&session_id)?;
         let dir = self.artifact_dir(&session_id)?;
-        fs::create_dir_all(&dir).map_err(|error| format!("create artifact directory: {error}"))?;
-        self.ensure_dir_within_workspace(&dir)?;
+        crate::tools::common::create_runtime_dir(&self.workspace_root, &dir)
+            .map_err(|error| format!("create artifact directory: {error}"))?;
 
         let reference = format!("ctxa-{}", uuid::Uuid::new_v4());
         let path = dir.join(format!("{reference}.txt"));
@@ -268,6 +268,25 @@ mod tests {
             Arc::clone(&session),
         )));
         (dir, session, store, ctx)
+    }
+
+    #[test]
+    fn spilled_context_stays_out_of_git_add() {
+        let (dir, _session, store, _ctx) = fixture();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        git(&["init"]);
+        store.store(ContextArtifactKind::Spill, "payload").unwrap();
+        fs::write(dir.path().join("source.rs"), "").unwrap();
+        git(&["add", "-A"]);
+        assert_eq!(git(&["ls-files"]), b"source.rs\n");
     }
 
     #[test]
