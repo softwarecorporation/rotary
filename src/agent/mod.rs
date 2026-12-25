@@ -1836,20 +1836,51 @@ impl Agent {
         let parent_id = self.subagent_parent_id.clone();
         let cancellation = self.cancellation_handle();
         let mut notifications = cancellation.subscribe_cancel();
-        let result = {
+        // Workers already have a timer that marks their handle Stopping.
+        let duration = self
+            .budget
+            .as_ref()
+            .filter(|_| parent_id.is_none())
+            .and_then(|budget| budget.max_duration_seconds);
+        let (result, expired) = {
             let turn = self.prompt_inner(text);
             tokio::pin!(turn);
+            let stop = async {
+                if let Some(seconds) = duration {
+                    let limit = std::time::Duration::from_secs(seconds);
+                    tokio::time::timeout(limit, notifications.changed())
+                        .await
+                        .err()
+                        .map(|_| seconds)
+                } else {
+                    let _ = notifications.changed().await;
+                    None
+                }
+            };
             tokio::select! {
-                result=&mut turn=>result,
-                _=notifications.changed()=> {
-                    // A cancel racing initial token reset must also cancel the new token.
+                biased;
+                expired = stop => {
+                    // Cancel cooperatively: dropping the turn could detach running tools.
                     cancellation.cancel();
                     for h in manager.list() {
-                        if h.parent_id()==parent_id {let _=manager.cancel(h.id());}
+                        if h.parent_id() == parent_id {
+                            let _ = manager.cancel(h.id());
+                        }
                     }
-                    turn.await
+                    (turn.await, expired)
                 }
+                result = &mut turn => (result, None),
             }
+        };
+        let result = match (result, expired) {
+            (Err(AgentError::Cancelled), Some(seconds)) => {
+                let reason = format!("time budget exceeded: {seconds}s");
+                self.emit(Event::BudgetExceeded {
+                    reason: reason.clone(),
+                });
+                Err(AgentError::BudgetExceeded(reason))
+            }
+            (result, _) => result,
         };
         if result.is_err() {
             let children = manager
