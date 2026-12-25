@@ -2,7 +2,7 @@ use crate::agent::ToolContext;
 use std::path::{Path, PathBuf};
 
 /// Keep generated files out of `git add -A` without hiding project-owned `.rx4` files.
-pub(crate) fn create_runtime_dir(root: &Path, dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_runtime_dir(root: &Path, dir: &Path, pattern: &str) -> std::io::Result<()> {
     use std::io::{ErrorKind, Write};
 
     let mut path = root.canonicalize()?;
@@ -18,11 +18,32 @@ pub(crate) fn create_runtime_dir(root: &Path, dir: &Path) -> std::io::Result<()>
             Err(e) => return Err(e),
         }
     }
-    match std::fs::File::create_new(path.join(".gitignore")) {
-        Ok(mut file) => file.write_all(b"*\n"),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
+    let ignore = path.join(".gitignore");
+    let rules = format!("/.gitignore\n/{pattern}\n");
+    if !ignore.try_exists()? {
+        // Concurrent workers must only see complete rules, never a partially written file.
+        let mut file = tempfile::NamedTempFile::new_in(&path)?;
+        file.write_all(rules.as_bytes())?;
+        match file.persist_noclobber(&ignore) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.error),
+        }
     }
+    let metadata = ignore.symlink_metadata()?;
+    if metadata.is_file() && metadata.len() <= rules.len() as u64 {
+        let existing = std::fs::read(&ignore)?;
+        if existing == rules.as_bytes() || existing == b"*\n" {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "cannot guarantee runtime exclusion: {} already exists",
+            ignore.display()
+        ),
+    ))
 }
 
 pub(crate) fn parse_str_field(args: &str, field: &str) -> Option<String> {

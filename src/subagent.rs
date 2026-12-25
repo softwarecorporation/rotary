@@ -1297,8 +1297,12 @@ impl SubagentManager {
         let repo = git_output(parent_workspace, &["rev-parse", "--show-toplevel"])?;
         let repo = PathBuf::from(repo.trim());
         let worktrees_dir = repo.join(".rx4").join("worktrees");
-        crate::tools::common::create_runtime_dir(&repo, &worktrees_dir)
-            .map_err(|e| SubagentError::GitError(format!("create worktrees dir: {e}")))?;
+        crate::tools::common::create_runtime_dir(
+            &repo,
+            &worktrees_dir,
+            "????????-????-????-????-????????????/",
+        )
+        .map_err(|e| SubagentError::GitError(format!("create worktrees dir: {e}")))?;
         let path = worktrees_dir.join(id);
         git_status(
             &repo,
@@ -2724,6 +2728,9 @@ mod tests {
         std::fs::write(tmp.path().join("tracked"), "content").expect("write");
         git_status(tmp.path(), &["add", "tracked"]).expect("add");
         git_status(tmp.path(), &["commit", "-m", "initial"]).expect("commit");
+        let workers = tmp.path().join(".rx4/worktrees");
+        std::fs::create_dir_all(&workers).unwrap();
+        std::fs::write(workers.join("README.md"), "").unwrap();
         let mut mgr = test_manager();
         let cfg = SubagentConfig {
             name: "iso".to_string(),
@@ -2738,7 +2745,7 @@ mod tests {
         git_status(tmp.path(), &["add", "-A"]).unwrap();
         assert_eq!(
             git_output(tmp.path(), &["diff", "--cached", "--name-only"]).unwrap(),
-            ".rx4/project.toml\n"
+            ".rx4/project.toml\n.rx4/worktrees/README.md\n"
         );
         mgr.cleanup(handle.id()).expect("cleanup");
         assert!(!worktree.exists());

@@ -36,8 +36,12 @@ impl ContextArtifactStore {
         let session_id = self.session.read().id.clone();
         crate::tools::common::validate_identifier(&session_id)?;
         let dir = self.artifact_dir(&session_id)?;
-        crate::tools::common::create_runtime_dir(&self.workspace_root, &dir)
-            .map_err(|error| format!("create artifact directory: {error}"))?;
+        crate::tools::common::create_runtime_dir(
+            &self.workspace_root,
+            &dir,
+            "ctxa-????????-????-????-????-????????????.txt",
+        )
+        .map_err(|error| format!("create artifact directory: {error}"))?;
 
         let reference = format!("ctxa-{}", uuid::Uuid::new_v4());
         let path = dir.join(format!("{reference}.txt"));
@@ -283,10 +287,36 @@ mod tests {
             output.stdout
         };
         git(&["init"]);
-        store.store(ContextArtifactKind::Spill, "payload").unwrap();
+        let runtime = store.artifact_dir("session-a").unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("README.md"), "").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| store.store(ContextArtifactKind::Spill, "payload").unwrap());
+            }
+        });
         fs::write(dir.path().join("source.rs"), "").unwrap();
         git(&["add", "-A"]);
-        assert_eq!(git(&["ls-files"]), b"source.rs\n");
+        assert_eq!(
+            git(&["ls-files"]),
+            b".rx4/artifacts/session-a/README.md\nsource.rs\n"
+        );
+    }
+
+    #[test]
+    fn spill_preserves_conflicting_project_ignore_rules() {
+        let (_dir, _session, store, _ctx) = fixture();
+        let runtime = store.artifact_dir("session-a").unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        for rules in ["", "*.log\n"] {
+            fs::write(runtime.join(".gitignore"), rules).unwrap();
+            assert!(store.store(ContextArtifactKind::Spill, "payload").is_err());
+            assert_eq!(
+                fs::read_to_string(runtime.join(".gitignore")).unwrap(),
+                rules
+            );
+            assert_eq!(fs::read_dir(&runtime).unwrap().count(), 1);
+        }
     }
 
     #[test]
