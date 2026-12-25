@@ -502,11 +502,20 @@ mod tests {
         let mut agent = agent(root.path());
         std::fs::write(root.path().join("large.rs"), " ".repeat(MAX_BYTES) + "x").unwrap();
         let calls = [
-            call("1", "write", json!({"path":"a.json","content":"{"})),
+            call(
+                "1",
+                "write",
+                json!({"path":"a.json","content":"[left,right]"}),
+            ),
+            call(
+                "first",
+                "edit",
+                json!({"path":"a.json","old_string":"left","new_string":"1"}),
+            ),
             call(
                 "2",
                 "edit",
-                json!({"path":"./a.json","old_string":"{","new_string":"{}"}),
+                json!({"path":"./a.json","old_string":"right","new_string":"2"}),
             ),
             call(
                 "3",
@@ -537,16 +546,25 @@ mod tests {
             }
         });
         let results = agent.execute_tools_sync(&calls, &ctx, None).await;
+        assert!(results
+            .iter()
+            .map(|r| &r.id)
+            .eq(calls.iter().map(|c| &c.id)));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.json")).unwrap(),
+            "[1,2]"
+        );
         assert!(!results[0].content.contains("[syntax]"));
+        assert!(!results[1].is_error && !results[1].content.contains("[syntax]"));
         assert!(
-            results[1].content.contains("\"status\":\"ok\""),
+            results[2].content.contains("\"status\":\"ok\""),
             "{results:?}"
         );
-        assert!(results[2].content.contains("\"status\":\"error\""));
-        assert!(!results[2].is_error);
-        assert!(results[3].is_error && !results[3].content.contains("[syntax]"));
-        assert!(results[4].content.contains("\"line\":2"));
-        assert!(results[5].content.contains("size limit"));
+        assert!(results[3].content.contains("\"status\":\"error\""));
+        assert!(!results[3].is_error);
+        assert!(results[4].is_error && !results[4].content.contains("[syntax]"));
+        assert!(results[5].content.contains("\"line\":2"));
+        assert!(results[6].content.contains("size limit"));
         assert_eq!(events.lock().len(), calls.len());
         for result in results {
             assert!(events.lock().contains(&result.content));

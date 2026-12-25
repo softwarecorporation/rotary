@@ -168,7 +168,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "edit",
-            "Perform a string replacement in a file. old_string must be unique.",
+            "Replace one unique old_string in a file. Send independent replacements as separate edit calls in one response, even for the same file. Wait for results before making dependent edits.",
             r#"{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}"#,
             fs::exec_edit,
             ToolEffect::Write,
