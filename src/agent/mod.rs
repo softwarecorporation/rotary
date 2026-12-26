@@ -2116,10 +2116,10 @@ impl Agent {
                                 }
                                 let remaining = self.max_tool_iterations - iteration;
                                 if self.feedback.is_some() && remaining <= 10 {
-                                    let guidance = if remaining == 1 {
-                                        "This is the final response. Report verified results and unfinished work without calling tools."
-                                    } else {
-                                        "Prioritize requested deliverables and verification. Reserve the last response for the user."
+                                    let guidance = match remaining {
+                                        1 => "This is the final response. Report verified results and unfinished work without calling tools.",
+                                        2 => "This is the last tool turn before the final reply. Skip optional work. Complete requested delivery now only if authorized and required checks pass.",
+                                        _ => "Prioritize requested deliverables and verification. Reserve the last response for the user.",
                                     };
                                     messages.push(Message::user(format!(
                                         "[engine budget] Model responses left, including this one: {remaining}. {guidance}"
@@ -5749,7 +5749,7 @@ mod tests {
         agent.prompt("finish the task").await.unwrap();
         let requests = requests.lock();
         assert_eq!(requests.len(), 2);
-        assert!(requests[0].last().unwrap().content.contains("this one: 2."));
+        assert!(requests[0].last().unwrap().content.contains("this one: 2. This is the last tool turn"));
         assert!(requests[1].last().unwrap().content.contains("this one: 1. This is the final response"));
         assert!(agent.request_messages().iter().all(|m| !m.content.contains("[engine budget]")));
     }
