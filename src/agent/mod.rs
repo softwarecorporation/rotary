@@ -3227,16 +3227,13 @@ impl Agent {
 
                 result.content = crate::secrets::Redactor::new().redact(&result.content);
 
-                if !result.is_error {
-                    match effect {
-                        ToolEffect::Read if !tracked_read => {
-                            tool_cache.insert(cache_key, result.clone()).await;
-                        }
-                        ToolEffect::Write | ToolEffect::Process => {
-                            tool_cache.invalidate_all();
-                        }
-                        ToolEffect::Read | ToolEffect::Network => {}
+                match effect {
+                    ToolEffect::Read if !tracked_read && !result.is_error => {
+                        tool_cache.insert(cache_key, result.clone()).await;
                     }
+                    // A command can change files before it fails or times out.
+                    ToolEffect::Write | ToolEffect::Process => tool_cache.invalidate_all(),
+                    ToolEffect::Read | ToolEffect::Network => {}
                 }
 
                 result

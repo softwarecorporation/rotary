@@ -419,36 +419,33 @@ async fn wait_and_drain(
     mut child: tokio::process::Child,
     timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), String> {
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    enum Stop {
+        Cancelled,
+        TimedOut,
+    }
 
+    // Keep bytes already read when the deadline drops the drain future.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
     let drain = async {
         let stdout_task = async {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf).await;
+            if let Some(mut pipe) = child.stdout.take() {
+                let _ = pipe.read_to_end(&mut stdout).await;
             }
-            buf
         };
         let stderr_task = async {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf).await;
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_end(&mut stderr).await;
             }
-            buf
         };
-        tokio::join!(stdout_task, stderr_task)
+        tokio::join!(stdout_task, stderr_task);
     };
-    let (buffers, mut stop_reason) =
-        match tokio::time::timeout_at(deadline, ctx.cancellation.run(drain)).await {
-            Ok(Ok(buffers)) => (Some(buffers), None),
-            Ok(Err(_)) => (None, Some("command cancelled".to_string())),
-            Err(_) => (
-                None,
-                Some(format!("command timed out after {}s", timeout.as_secs())),
-            ),
-        };
+    let mut stop_reason = match tokio::time::timeout_at(deadline, ctx.cancellation.run(drain)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => Some(Stop::Cancelled),
+        Err(_) => Some(Stop::TimedOut),
+    };
     // Pipes closing does not prove that a redirected descendant has stopped.
     // Never reap the direct child before the owned group is proved stopped.
     let pid = child.id().ok_or("direct child ownership unavailable")?;
@@ -462,9 +459,9 @@ async fn wait_and_drain(
     loop {
         if stop_reason.is_none() {
             if ctx.cancellation.is_canceled() {
-                stop_reason = Some("command cancelled".into());
+                stop_reason = Some(Stop::Cancelled);
             } else if tokio::time::Instant::now() >= deadline {
-                stop_reason = Some(format!("command timed out after {}s", timeout.as_secs()));
+                stop_reason = Some(Stop::TimedOut);
             }
         }
         let control = Arc::clone(&ctx.process_settlement);
@@ -534,36 +531,29 @@ async fn wait_and_drain(
             }
         }
     };
-    if let Some(reason) = stop_reason {
-        Err(reason)
-    } else {
-        let (stdout, stderr) = buffers.ok_or("process output unavailable")?;
-        Ok((stdout, stderr, exit_code))
+    match stop_reason {
+        None => Ok((stdout, stderr, exit_code)),
+        Some(Stop::Cancelled) => Err("command cancelled".into()),
+        Some(Stop::TimedOut) => {
+            let mut error = format!("command timed out after {}s", timeout.as_secs());
+            if !stdout.is_empty() || !stderr.is_empty() {
+                error.push_str("\nPartial output:\n");
+                append_output(&mut error, &stdout, &stderr);
+            }
+            Err(error)
+        }
     }
 }
 
 #[cfg(feature = "builtin-tools")]
-fn format_output(stdout_buf: Vec<u8>, stderr_buf: Vec<u8>, exit_code: i32) -> String {
-    let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
-
-    let mut result = String::new();
-    if !stdout.is_empty() {
-        result.push_str(&stdout);
-    }
+fn append_output(result: &mut String, stdout: &[u8], stderr: &[u8]) {
+    result.push_str(&String::from_utf8_lossy(stdout));
     if !stderr.is_empty() {
-        if !result.is_empty() {
+        if !stdout.is_empty() {
             result.push_str("\n--- stderr ---\n");
         }
-        result.push_str(&stderr);
+        result.push_str(&String::from_utf8_lossy(stderr));
     }
-    if exit_code != 0 {
-        result.push_str(&format!("\n(exit code: {exit_code})"));
-    }
-    if result.is_empty() {
-        result = "(no output)".to_string();
-    }
-    result
 }
 
 #[cfg(feature = "builtin-tools")]
@@ -645,7 +635,14 @@ async fn run_bash_with_retry(
                 "OS sandbox aborted the process (exit {exit_code}, no output); refuse fail-open"
             ));
         }
-        let result = format_output(stdout_buf, stderr_buf, exit_code);
+        let mut result = String::new();
+        append_output(&mut result, &stdout_buf, &stderr_buf);
+        if exit_code != 0 {
+            result.push_str(&format!("\n(exit code: {exit_code})"));
+        }
+        if result.is_empty() {
+            result.push_str("(no output)");
+        }
         ctx.capture_verification(&command, &working_dir, exit_code, &result);
         return Ok(result);
     }
