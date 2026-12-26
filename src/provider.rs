@@ -824,20 +824,19 @@ fn parse_anthropic_event(
     }
 }
 
-#[cfg(feature = "providers")]
-fn parse_token_usage(value: &serde_json::Value) -> Option<crate::cost::TokenUsage> {
+pub(crate) fn parse_token_usage(value: &serde_json::Value) -> Option<crate::cost::TokenUsage> {
     let number = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let detail = |key: &str| {
+        value["prompt_tokens_details"][key]
+            .as_u64()
+            .or_else(|| value["input_tokens_details"][key].as_u64())
+            .unwrap_or(0) as usize
+    };
     let usage = crate::cost::TokenUsage {
         input_tokens: number("input_tokens").max(number("prompt_tokens")),
         output_tokens: number("output_tokens").max(number("completion_tokens")),
-        cache_read_tokens: number("cache_read_input_tokens").max(
-            value
-                .get("prompt_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-        ),
-        cache_write_tokens: number("cache_creation_input_tokens"),
+        cache_read_tokens: number("cache_read_input_tokens").max(detail("cached_tokens")),
+        cache_write_tokens: number("cache_creation_input_tokens").max(detail("cache_write_tokens")),
     };
     (usage.input_tokens > 0
         || usage.output_tokens > 0
@@ -1138,7 +1137,7 @@ mod tests {
                 "usage": {
                     "prompt_tokens": 1000,
                     "completion_tokens": 200,
-                    "prompt_tokens_details": {"cached_tokens": 800}
+                    "prompt_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 150}
                 }
             }),
             "openai",
@@ -1150,7 +1149,7 @@ mod tests {
                 input_tokens: 1000,
                 output_tokens: 200,
                 cache_read_tokens: 800,
-                ..
+                cache_write_tokens: 150,
             })
         ));
     }

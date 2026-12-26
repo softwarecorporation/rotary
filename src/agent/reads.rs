@@ -302,6 +302,28 @@ mod tests {
             .1
     }
 
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn timeout_preserves_shell_output_and_changes_to_the_workspace() {
+        let (dir, agent) = fixture();
+        let list = r#"{"path":"."}"#;
+        assert!(!run(&agent, "ls", list).await.content.contains("created"));
+        let command = r#"{"command":"echo saved > created; echo progress; echo warning >&2; sleep 5","timeout":1}"#;
+        let result = run(&agent, "bash", command).await;
+        assert!(
+            result.is_error && result.content.contains("timed out"),
+            "{}",
+            result.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("created")).unwrap(),
+            "saved\n"
+        );
+        assert!(run(&agent, "ls", list).await.content.contains("created"));
+        assert!(result.content.contains("progress"), "{}", result.content);
+        assert!(result.content.contains("warning"), "{}", result.content);
+    }
+
     #[tokio::test]
     async fn redaction_spill_neither_authorizes_overwrite_nor_suppresses_retry() {
         let (dir, mut agent) = fixture();

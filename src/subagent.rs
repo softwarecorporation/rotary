@@ -113,8 +113,9 @@ pub struct SubagentBudget {
 /// Obtain a snapshot from [`Agent::subagent_authority`]. A manager configured
 /// with [`SubagentManager::with_authority`] applies it to every child, carrying
 /// host policy, custom authorization and approval gates, sandboxing, active
-/// scope, and the parent's remaining budget. Child configuration can only
-/// narrow that authority.
+/// scope, model prices and the parent's remaining budget. Child configuration
+/// can only narrow that authority. Workers inherit the feedback setting, never
+/// the parent's verification history.
 ///
 /// A manager without this snapshot remains a host-owned capability: its
 /// explicit [`SubagentConfig`] is authoritative for backward compatibility.
@@ -134,7 +135,9 @@ pub struct SubagentAuthority {
     pub(crate) os_sandbox: Option<Arc<crate::sandbox::OsSandboxRunner>>,
     pub(crate) os_sandbox_failed: bool,
     pub(crate) budget: Option<AgentBudget>,
+    pub(crate) pricing_registry: crate::cost::PricingRegistry,
     pub(crate) max_tool_iterations: usize,
+    pub(crate) feedback_enabled: bool,
 }
 
 impl std::fmt::Debug for SubagentAuthority {
@@ -151,6 +154,7 @@ impl std::fmt::Debug for SubagentAuthority {
             .field("os_sandbox_failed", &self.os_sandbox_failed)
             .field("budget", &self.budget)
             .field("max_tool_iterations", &self.max_tool_iterations)
+            .field("feedback_enabled", &self.feedback_enabled)
             .finish()
     }
 }
@@ -259,6 +263,7 @@ pub struct SubagentResult {
     /// Error message if the subagent failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Estimated USD for this worker only. Unpriced models contribute zero.
     #[serde(default)]
     pub cost: f64,
     #[serde(default)]
@@ -1297,8 +1302,12 @@ impl SubagentManager {
         let repo = git_output(parent_workspace, &["rev-parse", "--show-toplevel"])?;
         let repo = PathBuf::from(repo.trim());
         let worktrees_dir = repo.join(".rx4").join("worktrees");
-        std::fs::create_dir_all(&worktrees_dir)
-            .map_err(|e| SubagentError::GitError(format!("create worktrees dir: {e}")))?;
+        crate::tools::common::create_runtime_dir(
+            &repo,
+            &worktrees_dir,
+            "????????-????-????-????-????????????/",
+        )
+        .map_err(|e| SubagentError::GitError(format!("create worktrees dir: {e}")))?;
         let path = worktrees_dir.join(id);
         git_status(
             &repo,
@@ -1786,23 +1795,26 @@ async fn execute_background_task(
     }
     let snapshot = handle.snapshot();
     let messages = snapshot.session.provider_messages();
-    let redactor = crate::secrets::Redactor::new();
+    // The loop can return Ok after spending its last step on a tool call.
+    let answer = messages.last().filter(|m| {
+        m.role == crate::provider::Role::Assistant
+            && m.tool_calls.is_empty()
+            && !m.content.trim().is_empty()
+    });
     let mut result = SubagentResult {
-        output: messages
-            .iter()
-            .rev()
-            .find(|m| m.role == crate::provider::Role::Assistant)
-            .map(|m| m.content.clone())
-            .unwrap_or_default(),
+        output: answer.map(|m| m.content.clone()).unwrap_or_default(),
         files_modified: vec![],
         tool_calls: messages
             .iter()
             .filter(|m| m.role == crate::provider::Role::Tool)
             .count(),
-        error: if stopping {
-            Some("cancelled".into())
-        } else {
-            prompt_result.err().map(|e| redactor.redact(&e.to_string()))
+        error: match prompt_result {
+            Err(e) => Some(crate::secrets::Redactor::new().redact(&e.to_string())),
+            Ok(()) if answer.is_none() => Some(format!(
+                "incomplete worker: no final response (max_steps={}); check for changes before retrying",
+                agent.max_tool_iterations
+            )),
+            Ok(()) => None,
         },
         cost: agent.total_cost(),
         duration_seconds: started.elapsed().as_secs(),
@@ -1983,10 +1995,20 @@ mod tests {
                     arguments: r#"{"prompt":"child task","isolate":false}"#.into(),
                 })
             } else {
-                crate::provider::StreamEvent::Done
+                crate::provider::StreamEvent::Delta("Done".into())
+            };
+            let usage = crate::cost::TokenUsage {
+                input_tokens: if matches!(event, crate::provider::StreamEvent::ToolCall(_)) {
+                    125_000
+                } else {
+                    0
+                },
+                output_tokens: 1,
+                ..Default::default()
             };
             Ok(Box::new(futures::stream::iter([
                 Ok(event),
+                Ok(crate::provider::StreamEvent::Usage(usage)),
                 Ok(crate::provider::StreamEvent::Done),
             ])))
         }
@@ -2623,6 +2645,67 @@ mod tests {
     }
 
     #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn worker_budget_uses_host_prices_and_deducts_the_delegating_call() {
+        let workspace = tempfile::tempdir().unwrap();
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        let manager = SubagentManager::new().with_model("worker-model");
+        let mut parent = Agent::new();
+        parent.set_workspace_root(workspace.path());
+        parent.set_policy(Policy::full_access());
+        parent.set_tools(tools);
+        parent.set_subagent_manager(manager.clone(), None);
+        parent.set_provider(Arc::new(DelegatingProvider {
+            parent_spawned: AtomicUsize::new(0),
+            child_write_emitted: AtomicUsize::new(0),
+        }));
+        parent.set_model("lead-model");
+        for (model, price) in [("lead-model", 5.0), ("worker-model", 4.0)] {
+            parent
+                .pricing_registry
+                .register(model, crate::cost::ModelPricing::new(price, 0.0));
+        }
+        parent.set_budget(AgentBudget {
+            max_cost: Some(1.0),
+            ..AgentBudget::default()
+        });
+
+        parent.prompt("parent task").await.unwrap();
+        let worker = manager.list().pop().expect("delegated worker");
+        let result = worker.wait().await;
+        assert_eq!(parent.total_cost(), 0.625);
+        assert_eq!(result.cost, 0.50);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("cost budget exceeded")),
+            "{result:?}"
+        );
+        assert!(!workspace.path().join("blocked.txt").exists());
+    }
+
+    #[cfg(feature = "providers")]
+    #[test]
+    fn worker_feedback_counts_down_its_own_response_limit() {
+        let mut parent = Agent::new();
+        for enabled in [false, true] {
+            parent.set_feedback_enabled(enabled);
+            let mut manager = test_manager().with_authority(parent.subagent_authority());
+            let mut worker = config("worker");
+            worker.max_steps = 1;
+            let handle = manager.spawn(worker, "check", Path::new(".")).unwrap();
+            let reply = handle.result().unwrap().output;
+            if enabled {
+                assert!(reply.contains("this one: 1. This is the final response"));
+            } else {
+                assert_eq!(reply, "check");
+            }
+        }
+    }
+
+    #[cfg(feature = "providers")]
     #[test]
     fn manager_list_and_get() {
         let mut mgr = test_manager();
@@ -2724,6 +2807,9 @@ mod tests {
         std::fs::write(tmp.path().join("tracked"), "content").expect("write");
         git_status(tmp.path(), &["add", "tracked"]).expect("add");
         git_status(tmp.path(), &["commit", "-m", "initial"]).expect("commit");
+        let workers = tmp.path().join(".rx4/worktrees");
+        std::fs::create_dir_all(&workers).unwrap();
+        std::fs::write(workers.join("README.md"), "").unwrap();
         let mut mgr = test_manager();
         let cfg = SubagentConfig {
             name: "iso".to_string(),
@@ -2734,6 +2820,12 @@ mod tests {
         let worktree = handle.worktree_path().expect("worktree");
         assert!(worktree.exists());
         assert!(worktree.join(".git").exists());
+        std::fs::write(tmp.path().join(".rx4/project.toml"), "").unwrap();
+        git_status(tmp.path(), &["add", "-A"]).unwrap();
+        assert_eq!(
+            git_output(tmp.path(), &["diff", "--cached", "--name-only"]).unwrap(),
+            ".rx4/project.toml\n.rx4/worktrees/README.md\n"
+        );
         mgr.cleanup(handle.id()).expect("cleanup");
         assert!(!worktree.exists());
         assert!(handle.worktree_path().is_none());

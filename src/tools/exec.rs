@@ -368,6 +368,7 @@ impl ExecRegistry {
 }
 
 type SettlementUnknownCallback = Arc<dyn Fn() + Send + Sync>;
+type BashInspectionHandler = Arc<dyn Fn(String) + Send + Sync>;
 #[cfg(test)]
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
 
@@ -378,6 +379,9 @@ pub struct ProcessSettlementControl {
     error: Mutex<Option<String>>,
     retry: tokio::sync::Notify,
     on_unknown: Mutex<Option<SettlementUnknownCallback>>,
+    pub(super) bash_inspection_handler: Mutex<Option<BashInspectionHandler>>,
+    // A sibling finishing must not clear another command's explicit recovery gate.
+    pub(super) bash_errors: Mutex<HashMap<u32, String>>,
     #[cfg(test)]
     inspector: Mutex<Option<SettlementInspector>>,
     #[cfg(test)]
@@ -385,22 +389,45 @@ pub struct ProcessSettlementControl {
 }
 
 impl ProcessSettlementControl {
+    /// Opt subsequent bash commands into one local inspection retry. If still
+    /// uncertain, call the handler once with a redacted error and await `retry()`.
+    /// The handler runs inline and should not block.
+    pub fn set_bash_inspection_retry_handler(
+        &self,
+        callback: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        *self.bash_inspection_handler.lock() = Some(Arc::new(callback));
+    }
+
     pub fn error(&self) -> Option<String> {
-        self.error.lock().clone()
+        self.error
+            .lock()
+            .clone()
+            .or_else(|| self.bash_errors.lock().values().next().cloned())
     }
     pub fn retry(&self) {
-        if self.error.lock().is_some() {
+        if self.error().is_some() {
             self.retry.notify_one();
         }
     }
-    pub(crate) fn record_unknown(&self, error: String) {
+    fn prepare_error(&self, error: &str) -> String {
+        // Publish uncertainty only after the worker is Stopping. A concurrent
+        // snapshot may see Stopping without details, never Running with unknown cleanup.
         let callback = self.on_unknown.lock().clone();
         if let Some(callback) = callback {
             callback();
         }
-        // Publish uncertainty only after the worker is Stopping. A concurrent
-        // snapshot may see Stopping without details, never Running with unknown cleanup.
-        *self.error.lock() = Some(crate::secrets::Redactor::new().redact(&error));
+        crate::secrets::Redactor::new().redact(error)
+    }
+    pub(crate) fn record_unknown(&self, error: String) {
+        let error = self.prepare_error(&error);
+        *self.error.lock() = Some(error);
+    }
+    #[cfg(feature = "builtin-tools")]
+    pub(super) fn record_bash_unknown(&self, pid: u32, error: &str) -> String {
+        let error = self.prepare_error(error);
+        self.bash_errors.lock().insert(pid, error.clone());
+        error
     }
     pub(crate) fn clear(&self) {
         *self.error.lock() = None;
@@ -545,12 +572,42 @@ fn owned_group(pid: u32) -> Result<rustix::process::Pid, String> {
 
 #[cfg(unix)]
 fn inspect_process_group(pid: u32, timeout: Duration) -> Result<bool, String> {
+    let ps =
+        |limit| bounded_control_command("/bin/ps", &["-e", "-o", "pgid=", "-o", "stat="], limit);
     #[cfg(target_os = "linux")]
-    if matches!(std::path::Path::new("/bin/ps").try_exists(), Ok(false)) {
-        return inspect_proc_group(std::path::Path::new("/proc"), pid, timeout)
-            .map_err(|e| format!("process group inspection via /proc failed: {e}"));
+    {
+        let root = std::path::Path::new("/proc");
+        if matches!(std::path::Path::new("/bin/ps").try_exists(), Ok(false)) {
+            return inspect_proc_group(root, pid, timeout)
+                .map_err(|e| format!("process group inspection via /proc failed: {e}"));
+        }
+        // Reserve half the observation budget for an independent, in-process scan.
+        inspect_linux_group(root, pid, timeout / 2, ps(timeout / 2))
     }
-    let bytes = bounded_control_command("/bin/ps", &["-e", "-o", "pgid=", "-o", "stat="], timeout)?;
+    #[cfg(not(target_os = "linux"))]
+    process_group_from_ps(pid, ps(timeout).map_err(|e| e.to_string())?)
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn inspect_linux_group(
+    root: &std::path::Path,
+    pid: u32,
+    timeout: Duration,
+    output: std::io::Result<Vec<u8>>,
+) -> Result<bool, String> {
+    match output {
+        Ok(bytes) => process_group_from_ps(pid, bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            inspect_proc_group(root, pid, timeout).map_err(|fallback| {
+                format!("{e}; process group inspection via /proc failed: {fallback}")
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn process_group_from_ps(pid: u32, bytes: Vec<u8>) -> Result<bool, String> {
     let table = String::from_utf8(bytes)
         .map_err(|_| "process inspection returned invalid text".to_string())?;
     process_group_stopped(pid, &table)
@@ -684,18 +741,19 @@ fn bounded_control_command(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("process inspection command unavailable: {e}"))?;
+        .map_err(|e| Error::other(format!("process inspection command unavailable: {e}")))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or("process inspection output unavailable")?;
+        .ok_or_else(|| Error::other("process inspection output unavailable"))?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout
@@ -711,24 +769,27 @@ fn bounded_control_command(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err("process inspection command timed out".to_string());
+                break Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "process inspection command timed out",
+                ));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("process inspection wait failed: {e}"));
+                break Err(Error::other(format!("process inspection wait failed: {e}")));
             }
         }
     };
     let bytes = reader
         .join()
-        .map_err(|_| "process inspection reader failed")?
-        .map_err(|e| format!("process inspection read failed: {e}"))?;
+        .map_err(|_| Error::other("process inspection reader failed"))?
+        .map_err(|e| Error::other(format!("process inspection read failed: {e}")))?;
     if !status?.success() {
-        return Err("process inspection command failed".into());
+        return Err(Error::other("process inspection command failed"));
     }
     if bytes.len() > 1024 * 1024 {
-        return Err("process inspection output exceeded limit".into());
+        return Err(Error::other("process inspection output exceeded limit"));
     }
     Ok(bytes)
 }
@@ -1039,12 +1100,23 @@ mod tests {
         fs::create_dir(root.join(pid.to_string())).unwrap();
         let mounts = root.join("self/mounts");
         fs::write(&mounts, "proc /proc proc rw 0 0\n").unwrap();
-        let inspect = || inspect_proc_group(root, pid, Duration::from_millis(100));
+        let inspect = || {
+            inspect_linux_group(
+                root,
+                pid,
+                Duration::from_millis(100),
+                Err(std::io::ErrorKind::TimedOut.into()),
+            )
+        };
         let record =
             |n, group, state| format!("{n} (sh) {state} 1 {group} {}1 0\n", "0 ".repeat(14));
         assert!(inspect().is_err());
         fs::write(root.join("self/stat"), record(pid, pid, 'Z')).unwrap();
         assert!(inspect().unwrap());
+        // A visible zombie cannot override a live ps result or unrelated helper failure.
+        let from_ps = |output| inspect_linux_group(root, pid, Duration::from_millis(100), output);
+        assert!(!from_ps(Ok(format!("{pid} R\n").into_bytes())).unwrap());
+        assert!(from_ps(Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
         let member = root.join(child.to_string());
         fs::create_dir(&member).unwrap();
         assert!(inspect_proc_group(root, pid, Duration::from_millis(5)).is_err());
@@ -1248,7 +1320,9 @@ mod tests {
     #[test]
     fn inspection_commands_time_out_and_unavailable_commands_are_unknown() {
         let start = Instant::now();
-        assert!(bounded_control_command("/bin/sleep", &["10"], Duration::from_millis(20)).is_err());
+        let error =
+            bounded_control_command("/bin/sleep", &["10"], Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(bounded_control_command(
             "/nonexistent-rx4-inspector",

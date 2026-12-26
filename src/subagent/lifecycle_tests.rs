@@ -73,6 +73,40 @@ async fn settled(handle: &SubagentHandle) -> SubagentResult {
 }
 
 #[tokio::test]
+async fn parent_time_budget_interrupts_pending_provider_and_settles_children() {
+    let (mut manager, started, active) = pending_manager();
+    let worker = manager
+        .spawn_background(SubagentConfig::default(), "wait", Path::new("."))
+        .unwrap();
+    entered(&started, 1).await;
+    let mut parent = Agent::new();
+    parent.set_provider(manager.provider.clone().unwrap());
+    parent.set_subagent_manager(manager.clone(), None);
+    let events = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&events);
+    parent.subscribe(move |event| {
+        if matches!(event, crate::agent::Event::BudgetExceeded { .. }) {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    parent.set_budget(AgentBudget {
+        max_duration_seconds: Some(1),
+        ..Default::default()
+    });
+    let result = tokio::time::timeout(Duration::from_secs(3), parent.prompt("wait"))
+        .await
+        .expect("parent deadline");
+    assert!(matches!(
+        result,
+        Err(crate::agent::AgentError::BudgetExceeded(_))
+    ));
+    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(started.available_permits(), 1);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(worker.status(), SubagentStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn provider_cancellation_drops_execution_before_one_terminal_event() {
     let (mut manager, started, active) = pending_manager();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -346,6 +380,35 @@ fn gated_manager() -> GateFixture {
         }))
         .with_tools(Arc::new(tools));
     (manager, started, release, active, requests)
+}
+
+#[tokio::test]
+async fn a_worker_needs_a_final_answer_before_its_step_limit() {
+    let (mut manager, _, release, _, _) = gated_manager();
+    release.add_permits(2);
+    for max_steps in [1, 2] {
+        let worker = manager
+            .spawn_background(
+                SubagentConfig {
+                    max_steps,
+                    ..SubagentConfig::default()
+                },
+                "read once and report",
+                Path::new("."),
+            )
+            .unwrap();
+        let result = settled(&worker).await;
+        assert_eq!(result.tool_calls, 1);
+        if max_steps == 1 {
+            assert_eq!(worker.status(), SubagentStatus::Failed);
+            assert!(result.error.unwrap().contains("no final response"));
+            assert!(result.output.is_empty());
+        } else {
+            assert_eq!(worker.status(), SubagentStatus::Completed);
+            assert_eq!(result.error, None);
+            assert_eq!(result.output, "completed");
+        }
+    }
 }
 
 #[tokio::test]

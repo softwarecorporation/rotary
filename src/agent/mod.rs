@@ -410,6 +410,14 @@ struct BackgroundQueue {
 
 type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
 
+#[derive(Default)]
+struct TodoAnchor {
+    index: usize,
+    state: String,
+    // Background results also use the user role. Count actual deliveries, not markup.
+    background_results: usize,
+}
+
 impl Drop for BackgroundQueue {
     fn drop(&mut self) {
         for pending in self.calls.drain(..) {
@@ -1066,7 +1074,9 @@ impl Agent {
             os_sandbox: self.os_sandbox.clone(),
             os_sandbox_failed: self.os_sandbox_failed,
             budget: self.remaining_subagent_budget(),
+            pricing_registry: self.pricing_registry.clone(),
             max_tool_iterations: self.max_tool_iterations,
+            feedback_enabled: self.feedback.is_some(),
         }
     }
 
@@ -1093,7 +1103,9 @@ impl Agent {
         self.os_sandbox = authority.os_sandbox.clone();
         self.os_sandbox_failed = authority.os_sandbox_failed;
         self.budget = budget;
+        self.pricing_registry.clone_from(&authority.pricing_registry);
         self.max_tool_iterations = max_tool_iterations.max(1);
+        self.set_feedback_enabled(authority.feedback_enabled);
         self.refresh_system_prompt();
     }
 
@@ -1379,11 +1391,23 @@ impl Agent {
     }
 
     fn record_usage(&mut self, usage: TokenUsage, estimated: bool) {
+        let input_includes_cache = self
+            .provider
+            .as_ref()
+            .is_some_and(|p| p.id() != "anthropic");
         if !estimated {
-            self.cache_stats.record_tokens(usage);
+            self.cache_stats.record_tokens(if input_includes_cache {
+                usage
+            } else {
+                usage.add_cache_to_input()
+            });
         }
-        self.session_cost
-            .record(&self.model, usage, &self.pricing_registry);
+        self.session_cost.record_usage(
+            &self.model,
+            usage,
+            &self.pricing_registry,
+            input_includes_cache,
+        );
         self.emit(Event::Usage {
             model: self.model.clone(),
             usage,
@@ -1555,22 +1579,26 @@ impl Agent {
         messages
     }
 
-    /// Add request-only engine state as a suffix of a cloned transcript.
-    ///
-    /// The durable system and conversation prefix remains cacheable, and the
-    /// overlay never enters the session.
-    fn request_messages_with_todo_state(&self) -> Vec<Message> {
+    /// Keep unchanged todo state at its first request boundary within this turn.
+    /// Moving it past each tool result defeats append-only provider caching.
+    fn request_messages_with_todo_state(&self, anchor: &mut TodoAnchor) -> Vec<Message> {
         let mut messages = self.request_messages();
-        self.append_verification_state(&mut messages);
-        if self.todo_config.is_none() {
-            return messages;
+        if self.todo_config.is_some() {
+            let state = serde_json::to_string(&*self.todo_state.read()).unwrap_or_default();
+            let overlay = format!(
+                "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
+            );
+            // Re-anchor after steering or a changed projection. Never split tool results.
+            if anchor.state != state
+                || messages.get(anchor.index).is_none_or(|m| m.role != Role::Assistant)
+                || messages[anchor.index..].iter().filter(|m| m.role == Role::User).count()
+                    != anchor.background_results
+            {
+                *anchor = TodoAnchor { index: messages.len(), state, background_results: 0 };
+            }
+            messages.insert(anchor.index, Message::user(overlay));
         }
-        let state = self.todo_state.read();
-        let state = serde_json::to_string(&*state).unwrap_or_default();
-        let overlay = format!(
-            "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
-        );
-        messages.push(Message::user(overlay));
+        self.append_verification_state(&mut messages);
         messages
     }
 
@@ -1829,20 +1857,51 @@ impl Agent {
         let parent_id = self.subagent_parent_id.clone();
         let cancellation = self.cancellation_handle();
         let mut notifications = cancellation.subscribe_cancel();
-        let result = {
+        // Workers already have a timer that marks their handle Stopping.
+        let duration = self
+            .budget
+            .as_ref()
+            .filter(|_| parent_id.is_none())
+            .and_then(|budget| budget.max_duration_seconds);
+        let (result, expired) = {
             let turn = self.prompt_inner(text);
             tokio::pin!(turn);
+            let stop = async {
+                if let Some(seconds) = duration {
+                    let limit = std::time::Duration::from_secs(seconds);
+                    tokio::time::timeout(limit, notifications.changed())
+                        .await
+                        .err()
+                        .map(|_| seconds)
+                } else {
+                    let _ = notifications.changed().await;
+                    None
+                }
+            };
             tokio::select! {
-                result=&mut turn=>result,
-                _=notifications.changed()=> {
-                    // A cancel racing initial token reset must also cancel the new token.
+                biased;
+                expired = stop => {
+                    // Cancel cooperatively: dropping the turn could detach running tools.
                     cancellation.cancel();
                     for h in manager.list() {
-                        if h.parent_id()==parent_id {let _=manager.cancel(h.id());}
+                        if h.parent_id() == parent_id {
+                            let _ = manager.cancel(h.id());
+                        }
                     }
-                    turn.await
+                    (turn.await, expired)
                 }
+                result = &mut turn => (result, None),
             }
+        };
+        let result = match (result, expired) {
+            (Err(AgentError::Cancelled), Some(seconds)) => {
+                let reason = format!("time budget exceeded: {seconds}s");
+                self.emit(Event::BudgetExceeded {
+                    reason: reason.clone(),
+                });
+                Err(AgentError::BudgetExceeded(reason))
+            }
+            (result, _) => result,
         };
         if result.is_err() {
             let children = manager
@@ -1929,6 +1988,7 @@ impl Agent {
         // Backgrounded tool calls for this turn. Dropped (aborted) on early
         // error paths; drained before the turn completes.
         let mut background = BackgroundQueue::new();
+        let mut todo_anchor = TodoAnchor::default();
 
         for iteration in 0..self.max_tool_iterations {
             if let Some(reason) = self.check_budget() {
@@ -1943,6 +2003,7 @@ impl Agent {
             // last model round, so this round sees them.
             for result in background.reap_finished() {
                 self.deliver_background_result(&ctx, result);
+                todo_anchor.background_results += 1;
             }
 
             let mut base_system =
@@ -1990,7 +2051,7 @@ impl Agent {
             #[cfg(feature = "providers")]
             let mut messages = Vec::new();
             #[cfg(not(feature = "providers"))]
-            let messages = self.request_messages_with_todo_state();
+            let messages = self.request_messages_with_todo_state(&mut todo_anchor);
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -2038,7 +2099,7 @@ impl Agent {
                                         }
                                     }
                                 }
-                                messages = self.request_messages_with_todo_state();
+                                messages = self.request_messages_with_todo_state(&mut todo_anchor);
                                 if let Some(warning) = warning {
                                     messages.push(Message::user(warning));
                                 }
@@ -2212,6 +2273,7 @@ impl Agent {
                 if !background.is_empty() {
                     for result in background.drain_all().await {
                         self.deliver_background_result(&ctx, result);
+                        todo_anchor.background_results += 1;
                     }
                     continue;
                 }
@@ -2668,7 +2730,13 @@ impl Agent {
                     results[idx] = Some(result);
                     continue;
                 }
-                let ctx = Arc::clone(ctx);
+                let mut ctx = Arc::clone(ctx);
+                // The turn context predates the response that requested this worker.
+                if self.budget.is_some() && normalize_tool_name(&call.name) == "spawn_agent" {
+                    if let Some(authority) = &mut Arc::make_mut(&mut ctx).subagent_authority {
+                        authority.budget = self.remaining_subagent_budget();
+                    }
+                }
                 let synthetic = self.progressive_mcp.is_some()
                     && progressive_mcp::is_synthetic(&self.tools, normalize_tool_name(&call.name));
                 let capture = if self.feedback.is_some() && !synthetic {
@@ -2784,7 +2852,7 @@ impl Agent {
                 match outcome {
                     Some(Ok((call, result))) => {
                         let mut result = result;
-                        self.spill_tool_result(ctx, &mut result);
+                        self.spill_tool_result(ctx, &call.name, &mut result);
                         if result.requires_approval() {
                             self.emit(Event::ApprovalRequired(
                                 crate::permissions::ApprovalRequest::from_call(
@@ -2830,7 +2898,7 @@ impl Agent {
 
         // Hosts persist ToolExecutionEnd. Only emit it once the slot is final.
         for (slot, mut result) in background.reclaim_open() {
-            self.spill_tool_result(ctx, &mut result);
+            self.spill_tool_result(ctx, &calls[slot].name, &mut result);
             self.emit(Event::ToolExecutionEnd(result.clone()));
             results[slot] = Some(result);
         }
@@ -2888,7 +2956,7 @@ impl Agent {
         ctx: &ToolContext,
         (call, mut result, stage): BackgroundResult,
     ) {
-        self.spill_tool_result(ctx, &mut result);
+        self.spill_tool_result(ctx, &call.name, &mut result);
         let tool = normalize_tool_name(&call.name).to_string();
         let status = if result.is_error { "error" } else { "done" };
         let content = format!(
@@ -2964,11 +3032,19 @@ impl Agent {
                 .execute_tool_pipeline(&call, ctx, destination.as_deref())
                 .await;
         }
-        self.spill_tool_result(ctx, &mut result);
+        self.spill_tool_result(ctx, &call.name, &mut result);
         (call, result)
     }
 
-    fn spill_tool_result(&self, ctx: &ToolContext, result: &mut ToolResult) {
+    fn spill_tool_result(&self, ctx: &ToolContext, tool: &str, result: &mut ToolResult) {
+        // Retrieval already enforces the caller's byte limit. Spilling it again
+        // would turn a requested page into a new artifact of numbered lines.
+        if tool == "retrieve_context_artifact"
+            && !result.is_error
+            && result.content.len() <= crate::context_artifact::MAX_RETRIEVAL_BYTES
+        {
+            return;
+        }
         if result.content.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES {
             match self
                 .context_artifact_store()
@@ -3137,9 +3213,11 @@ impl Agent {
                     resolved_name,
                     call.arguments
                 );
-                // Tracked reads must observe disk and refresh hashline visibility.
-                let tracked_read = reads.is_some() && resolved_name == "read";
-                if effect == ToolEffect::Read && !tracked_read {
+                // Workers finish independently of parent writes. Tracked reads refresh hashline visibility.
+                let cacheable_read = effect == ToolEffect::Read
+                    && resolved_name != "list_subagents"
+                    && !(reads.is_some() && resolved_name == "read");
+                if cacheable_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);
                         return ToolResult::ok(&call.id, cached.content);
@@ -3173,16 +3251,13 @@ impl Agent {
 
                 result.content = crate::secrets::Redactor::new().redact(&result.content);
 
-                if !result.is_error {
-                    match effect {
-                        ToolEffect::Read if !tracked_read => {
-                            tool_cache.insert(cache_key, result.clone()).await;
-                        }
-                        ToolEffect::Write | ToolEffect::Process => {
-                            tool_cache.invalidate_all();
-                        }
-                        ToolEffect::Read | ToolEffect::Network => {}
+                match effect {
+                    ToolEffect::Read if cacheable_read && !result.is_error => {
+                        tool_cache.insert(cache_key, result.clone()).await;
                     }
+                    // A command can change files before it fails or times out.
+                    ToolEffect::Write | ToolEffect::Process => tool_cache.invalidate_all(),
+                    ToolEffect::Read | ToolEffect::Network => {}
                 }
 
                 result
@@ -3711,6 +3786,7 @@ mod tests {
         type Attempt = Vec<Result<StreamEvent, ProviderError>>;
 
         struct ScriptedProvider {
+            id: &'static str,
             attempts: parking_lot::Mutex<VecDeque<Attempt>>,
             trace: Arc<parking_lot::Mutex<Vec<&'static str>>>,
         }
@@ -3718,7 +3794,7 @@ mod tests {
         #[async_trait::async_trait]
         impl Provider for ScriptedProvider {
             fn id(&self) -> &str {
-                "stream-usage-test"
+                self.id
             }
 
             fn name(&self) -> &str {
@@ -3739,12 +3815,16 @@ mod tests {
             }
         }
 
-        fn agent(attempts: Vec<Attempt>) -> (Agent, Arc<parking_lot::Mutex<Vec<&'static str>>>) {
+        fn agent(
+            id: &'static str,
+            attempts: Vec<Attempt>,
+        ) -> (Agent, Arc<parking_lot::Mutex<Vec<&'static str>>>) {
             let trace = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let mut agent = Agent::new();
             agent.set_model("gpt-4o");
             agent.async_tools.enabled = false;
             agent.set_provider(Arc::new(ScriptedProvider {
+                id,
                 attempts: parking_lot::Mutex::new(attempts.into()),
                 trace: Arc::clone(&trace),
             }));
@@ -3779,6 +3859,36 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn cache_prices_and_hit_rates_follow_the_provider_input_count() {
+            let base = crate::cost::ModelPricing::new(10.0, 20.0);
+            let priced = base.with_cache_read(2.0).with_cache_write(15.0);
+            for (id, price, micros, input) in [
+                ("openai", priced, 1360.0, 100.0),
+                ("openai", base.with_cache_read(2.0), 1160.0, 100.0),
+                ("openai", base, 1400.0, 100.0),
+                ("anthropic", priced, 2060.0, 170.0),
+            ] {
+                let (mut agent, _) = agent(
+                    id,
+                    vec![vec![
+                        Ok(StreamEvent::Delta("done".into())),
+                        usage(100),
+                        Ok(StreamEvent::Done),
+                    ]],
+                );
+                agent.pricing_registry.register(&agent.model, price);
+                agent.prompt("hello").await.unwrap();
+                assert_eq!(agent.session_cost().entries()[0].usage.input_tokens, 100);
+                assert!(
+                    (agent.total_cost() * 1e6 - micros).abs() < 1e-9,
+                    "{id}: {}",
+                    agent.total_cost()
+                );
+                assert!((agent.cache_stats().cache_hit_rate - 30.0 / input).abs() < 1e-9);
+            }
+        }
+
+        #[tokio::test]
         async fn errors_record_actual_usage_once_without_completing_message() {
             for retry in [false, true] {
                 let attempts = if retry {
@@ -3790,7 +3900,7 @@ mod tests {
                         Err(ProviderError::Api("incomplete response".into())),
                     ]]
                 };
-                let (mut agent, trace) = agent(attempts);
+                let (mut agent, trace) = agent("stream-usage-test", attempts);
                 assert!(matches!(
                     agent.prompt("hello").await,
                     Err(AgentError::Provider(_))
@@ -3818,7 +3928,7 @@ mod tests {
                     completion.push(usage(200));
                 }
                 completion.push(Ok(StreamEvent::Done));
-                let (mut agent, trace) = agent(vec![failed(100), completion]);
+                let (mut agent, trace) = agent("stream-usage-test", vec![failed(100), completion]);
                 agent.prompt("hello").await.unwrap();
                 assert_eq!(
                     *trace.lock(),
@@ -3851,7 +3961,7 @@ mod tests {
 
         #[tokio::test]
         async fn failed_usage_exhausting_budget_prevents_retry() {
-            let (mut agent, trace) = agent(vec![failed(1_000_000)]);
+            let (mut agent, trace) = agent("stream-usage-test", vec![failed(1_000_000)]);
             agent.set_budget(AgentBudget {
                 max_cost: Some(0.01),
                 ..Default::default()
@@ -4031,6 +4141,7 @@ mod tests {
         let mut agent = Agent::new();
         agent.set_tools(registry);
         agent.set_policy(Policy::full_access());
+        agent.set_todo_config(TodoConfig::default());
         agent.async_tools.sync_window = Duration::from_millis(30);
         let rounds = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -4075,6 +4186,7 @@ mod tests {
         );
         let seen = seen.lock();
         assert!(seen.len() >= 3);
+        assert!(seen[2].starts_with(&seen[1]));
         assert!(
             seen[seen.len() - 1]
                 .iter()
@@ -4191,6 +4303,7 @@ mod tests {
             let mut agent = Agent::new();
             agent.set_policy(Policy::full_access());
             agent.set_tools(registry);
+            agent.set_todo_config(TodoConfig::default());
             agent.async_tools.sync_window = Duration::from_millis(1);
             agent.set_provider(Arc::new(RecordingProvider {
                 requests: Arc::clone(&requests),
@@ -4203,6 +4316,7 @@ mod tests {
 
             let requests = requests.lock();
             assert_eq!(requests.len(), 3);
+            assert!(requests[2].starts_with(&requests[1]));
             assert!(requests[1].iter().any(|m| m.role == Role::Tool
                 && m.tool_call_id.as_deref() == Some("oracle_call")
                 && m.content.contains("[running in background]")));
@@ -4574,12 +4688,31 @@ mod tests {
             .await;
         assert!(!retrieved.is_error, "{}", retrieved.content);
         assert!(retrieved.content.contains("1: needle"));
-        assert!(agent
-            .session
-            .read()
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.kind == crate::session::ContextArtifactKind::Spill));
+
+        // The preview cuts the 1,171st seven-byte line after two bytes.
+        let results = agent
+            .execute_tools_sync(
+                &[ToolCall {
+                    id: "continue-call".into(),
+                    name: "retrieve_context_artifact".into(),
+                    arguments: serde_json::json!({
+                        "reference": reference,
+                        "start_line": 1171,
+                        "max_bytes": 16384,
+                    })
+                    .to_string(),
+                }],
+                &ctx,
+                None,
+            )
+            .await;
+        assert!(results[0].content.contains("1171: needle"));
+        assert!(results[0].content.contains("2000: needle"));
+        assert!(results[0].spill.is_none());
+        assert!(spilled.content.contains("start_line 1171"));
+        let session = agent.session.read();
+        assert_eq!(session.artifacts.len(), 1);
+        assert_eq!(session.artifacts[0].kind, crate::session::ContextArtifactKind::Spill);
     }
 
     #[tokio::test]
@@ -4709,6 +4842,38 @@ mod tests {
 
         agent.execute_single_tool(&read_call, &ctx).await;
         assert_eq!(CACHE_READ_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn repeated_worker_polls_see_background_results_without_a_parent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut family =
+            crate::subagent::SubagentManager::new().with_provider(Arc::new(SummaryProvider));
+        let tools = ToolRegistry::new();
+        crate::tools::register_spawn_agent_tool(
+            &tools,
+            Arc::new(parking_lot::Mutex::new(family.clone())),
+        );
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_tools(tools);
+        agent.set_policy(Policy::full_access());
+        let ctx = Arc::new(agent.tool_context());
+        let poll = ToolCall {
+            id: "poll".into(),
+            name: "list_subagents".into(),
+            arguments: "{}".into(),
+        };
+        assert_eq!(agent.execute_single_tool(&poll, &ctx).await.1.content, "[]");
+        let worker = family
+            .spawn_background(Default::default(), "summarize", dir.path())
+            .unwrap();
+        let answer = worker.wait().await;
+        assert!(answer.error.is_none());
+        let result = agent.execute_single_tool(&poll, &ctx).await.1;
+        let rows: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(rows[0]["result"]["output"], answer.output);
     }
 
     #[tokio::test]
@@ -5576,6 +5741,42 @@ mod tests {
         assert!(requests[0].last().unwrap().content.contains("this one: 2."));
         assert!(requests[1].last().unwrap().content.contains("this one: 1. This is the final response"));
         assert!(agent.request_messages().iter().all(|m| !m.content.contains("[engine budget]")));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn unchanged_todos_preserve_the_provider_prefix_across_tool_calls() {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut agent = Agent::new();
+        agent.set_todo_config(TodoConfig::default());
+        // No todo tool is registered, so the rejected call leaves the state unchanged.
+        agent.set_provider(Arc::new(TodoOverlayProvider {
+            requests: Arc::clone(&requests),
+        }));
+        agent.prompt("finish the task").await.unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].last().unwrap().content.starts_with("<engine_todo_state>"));
+        assert!(requests[1].starts_with(&requests[0]));
+        assert_eq!(requests[1].last().unwrap().role, Role::Tool);
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn steering_that_quotes_background_output_still_precedes_the_todo_state() {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut agent = Agent::new();
+        agent.set_todo_config(TodoConfig::default());
+        agent.set_provider(Arc::new(TodoOverlayProvider {
+            requests: Arc::clone(&requests),
+        }));
+        let steering = "<background_result call=\"1\">check this</background_result>";
+        agent.steering_handle().push(steering.into());
+        agent.prompt("finish the task").await.unwrap();
+        let requests = requests.lock();
+        let second = &requests[1];
+        assert_eq!(second[second.len() - 2].content, steering);
+        assert_eq!(second.last(), requests[0].last());
     }
 
     #[cfg(feature = "providers")]
@@ -6877,7 +7078,7 @@ mod tests {
         };
         assert!(!agent.execute_tools_sync(&[search], &ctx, None).await[0].is_error);
         assert!(agent
-            .request_messages_with_todo_state()
+            .request_messages_with_todo_state(&mut TodoAnchor::default())
             .iter()
             .any(|m| m.content.contains(r#""freshness":"fresh""#)));
         std::fs::write(file, "new").unwrap();

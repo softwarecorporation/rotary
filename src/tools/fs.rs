@@ -419,52 +419,51 @@ async fn wait_and_drain(
     mut child: tokio::process::Child,
     timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), String> {
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    enum Stop {
+        Cancelled,
+        TimedOut,
+    }
 
+    // Keep bytes already read when the deadline drops the drain future.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
     let drain = async {
         let stdout_task = async {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf).await;
+            if let Some(mut pipe) = child.stdout.take() {
+                let _ = pipe.read_to_end(&mut stdout).await;
             }
-            buf
         };
         let stderr_task = async {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf).await;
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_end(&mut stderr).await;
             }
-            buf
         };
-        tokio::join!(stdout_task, stderr_task)
+        tokio::join!(stdout_task, stderr_task);
     };
-    let (buffers, mut stop_reason) =
-        match tokio::time::timeout_at(deadline, ctx.cancellation.run(drain)).await {
-            Ok(Ok(buffers)) => (Some(buffers), None),
-            Ok(Err(_)) => (None, Some("command cancelled".to_string())),
-            Err(_) => (
-                None,
-                Some(format!("command timed out after {}s", timeout.as_secs())),
-            ),
-        };
+    let mut stop_reason = match tokio::time::timeout_at(deadline, ctx.cancellation.run(drain)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => Some(Stop::Cancelled),
+        Err(_) => Some(Stop::TimedOut),
+    };
     // Pipes closing does not prove that a redirected descendant has stopped.
     // Never reap the direct child before the owned group is proved stopped.
-    let mut group = crate::tools::exec::OwnedProcessGroup::new(
-        child.id().ok_or("direct child ownership unavailable")?,
-    );
+    let pid = child.id().ok_or("direct child ownership unavailable")?;
+    let mut group = crate::tools::exec::OwnedProcessGroup::new(pid);
+    let mut handler = ctx
+        .process_settlement
+        .bash_inspection_handler
+        .lock()
+        .clone();
+    let mut retried = false;
     loop {
         if stop_reason.is_none() {
             if ctx.cancellation.is_canceled() {
-                stop_reason = Some("command cancelled".into());
+                stop_reason = Some(Stop::Cancelled);
             } else if tokio::time::Instant::now() >= deadline {
-                stop_reason = Some(format!("command timed out after {}s", timeout.as_secs()));
+                stop_reason = Some(Stop::TimedOut);
             }
         }
-        let retry = ctx.process_settlement.retry_notice();
-        tokio::pin!(retry);
-        retry.as_mut().enable();
         let control = Arc::clone(&ctx.process_settlement);
         let stopping = stop_reason.is_some();
         // Await each bounded helper completely; cancellation must not detach a
@@ -482,10 +481,7 @@ async fn wait_and_drain(
             Ok((owned, result)) => {
                 group = owned;
                 match result {
-                    Ok(true) => {
-                        ctx.process_settlement.clear();
-                        break;
-                    }
+                    Ok(true) => break,
                     Ok(false) => {
                         let _ = ctx
                             .cancellation
@@ -493,66 +489,71 @@ async fn wait_and_drain(
                             .await;
                     }
                     Err(error) => {
-                        ctx.process_settlement.record_unknown(error);
+                        if !retried && handler.is_some() {
+                            // Keep the same unreaped child and the group's signal history.
+                            retried = true;
+                            continue;
+                        }
+                        let retry = ctx.process_settlement.retry_notice();
+                        tokio::pin!(retry);
+                        retry.as_mut().enable();
+                        let error = ctx.process_settlement.record_bash_unknown(pid, &error);
+                        if let Some(report) = handler.take() {
+                            report(error);
+                        }
                         retry.await;
                     }
                 }
             }
             Err(error) => {
-                ctx.process_settlement.record_unknown(format!(
-                    "process cleanup ownership lost; external reconciliation required: {error}"
-                ));
+                ctx.process_settlement.record_bash_unknown(
+                    pid,
+                    &format!("process cleanup ownership lost; external reconciliation required: {error}"),
+                );
                 std::future::pending::<()>().await;
                 return Err("process cleanup ownership lost".into());
             }
         }
     }
     let exit_code = loop {
-        let retry = ctx.process_settlement.retry_notice();
-        tokio::pin!(retry);
-        retry.as_mut().enable();
         match child.wait().await {
             Ok(status) => {
-                ctx.process_settlement.clear();
+                ctx.process_settlement.bash_errors.lock().remove(&pid);
                 break status.code().unwrap_or(-1);
             }
             Err(error) => {
+                let retry = ctx.process_settlement.retry_notice();
+                tokio::pin!(retry);
+                retry.as_mut().enable();
                 ctx.process_settlement
-                    .record_unknown(format!("direct child reaping unconfirmed: {error}"));
+                    .record_bash_unknown(pid, &format!("direct child reaping unconfirmed: {error}"));
                 retry.await;
             }
         }
     };
-    if let Some(reason) = stop_reason {
-        Err(reason)
-    } else {
-        let (stdout, stderr) = buffers.ok_or("process output unavailable")?;
-        Ok((stdout, stderr, exit_code))
+    match stop_reason {
+        None => Ok((stdout, stderr, exit_code)),
+        Some(Stop::Cancelled) => Err("command cancelled".into()),
+        Some(Stop::TimedOut) => {
+            let mut error = format!("command timed out after {}s", timeout.as_secs());
+            if !stdout.is_empty() || !stderr.is_empty() {
+                error.push_str("\nPartial output:\n");
+                append_output(&mut error, &stdout, &stderr);
+            }
+            Err(error)
+        }
     }
 }
 
 #[cfg(feature = "builtin-tools")]
-fn format_output(stdout_buf: Vec<u8>, stderr_buf: Vec<u8>, exit_code: i32) -> String {
-    let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
-
-    let mut result = String::new();
-    if !stdout.is_empty() {
-        result.push_str(&stdout);
-    }
+fn append_output(result: &mut String, stdout: &[u8], stderr: &[u8]) {
+    result.push_str(&String::from_utf8_lossy(stdout));
     if !stderr.is_empty() {
-        if !result.is_empty() {
+        if !stdout.is_empty() {
             result.push_str("\n--- stderr ---\n");
         }
-        result.push_str(&stderr);
+        result.push_str(&String::from_utf8_lossy(stderr));
     }
-    if exit_code != 0 {
-        result.push_str(&format!("\n(exit code: {exit_code})"));
-    }
-    if result.is_empty() {
-        result = "(no output)".to_string();
-    }
-    result
 }
 
 #[cfg(feature = "builtin-tools")]
@@ -634,7 +635,16 @@ async fn run_bash_with_retry(
                 "OS sandbox aborted the process (exit {exit_code}, no output); refuse fail-open"
             ));
         }
-        let result = format_output(stdout_buf, stderr_buf, exit_code);
+        // Long output is previewed from the front. Keep failures in view.
+        let mut result = if exit_code == 0 {
+            String::new()
+        } else {
+            format!("(exit code: {exit_code})\n")
+        };
+        append_output(&mut result, &stdout_buf, &stderr_buf);
+        if result.is_empty() {
+            result.push_str("(no output)");
+        }
         ctx.capture_verification(&command, &working_dir, exit_code, &result);
         return Ok(result);
     }
