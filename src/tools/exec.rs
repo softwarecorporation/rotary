@@ -548,9 +548,21 @@ impl OwnedProcessGroup {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited(pid: rustix::process::Pid) -> rustix::io::Result<bool> {
+    use rustix::process::{waitid, WaitId, WaitIdOptions};
+
+    // NOWAIT keeps the PID reserved until we have checked the whole group.
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map(|status| status.is_some())
+}
+
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn owned_group(pid: u32) -> Result<rustix::process::Pid, String> {
-    use rustix::process::{self, Pid, WaitId, WaitIdOptions};
+    use rustix::process::{self, Pid};
 
     // kill(-1, ...) is a broadcast. Never truncate, target our own group,
     // or release the direct child's PID while checking ownership.
@@ -562,11 +574,7 @@ fn owned_group(pid: u32) -> Result<rustix::process::Pid, String> {
     if group == process::getpgrp() || process::getpgid(Some(group)) != Ok(group) {
         return Err("process group leader not confirmed".into());
     }
-    process::waitid(
-        WaitId::Pid(group),
-        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-    )
-    .map_err(|e| format!("process group ownership not confirmed: {e}"))?;
+    child_exited(group).map_err(|e| format!("process group ownership not confirmed: {e}"))?;
     Ok(group)
 }
 
@@ -858,9 +866,16 @@ fn finish_session_timeout(
             ));
             return Ok(output);
         }
-        // try_wait() would reap the shell before live descendants were known
-        // stopped. Observe the whole owned group first, including normal exit.
-        if session.group.observe(control, Duration::from_millis(500))? && readers_finished(session)
+        // A live child rules out settlement. On exit or an inconclusive poll,
+        // check for descendants even if they closed or redirected both pipes.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let may_have_exited =
+            child_exited(rustix::process::Pid::from_child(&session.child)).unwrap_or(true);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let may_have_exited = true;
+        if may_have_exited
+            && session.group.observe(control, Duration::from_millis(500))?
+            && readers_finished(session)
         {
             return finish_session(session);
         }
@@ -1448,6 +1463,29 @@ mod tests {
             .expect("wait");
         assert_eq!(output.exit_code, Some(0));
         assert_eq!(output.stdout, "ok\n");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn wait_survives_inspector_unavailability_while_the_child_runs() {
+        let registry = Arc::new(ExecRegistry::new());
+        let workspace = tempfile::tempdir().unwrap();
+        let done = workspace.path().join("done");
+        let command = format!(
+            "exec >/dev/null 2>&1; sleep 0.2; touch '{}'; exit 7",
+            done.display()
+        );
+        registry.settlement.set_inspector(move |pid| {
+            if !done.exists() {
+                return Err("process inspection command timed out".into());
+            }
+            inspect_process_group(pid, Duration::from_millis(500))
+        });
+        let process = registry.spawn("/bin/sh", &["-c".into(), command]).unwrap();
+        let result = registry.wait_timeout(&process.process_id, Duration::from_secs(3));
+        *registry.settlement.inspector.lock() = None;
+        registry.shutdown().unwrap();
+        assert_eq!(result.unwrap().exit_code, Some(7));
     }
 
     #[test]
