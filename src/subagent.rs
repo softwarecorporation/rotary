@@ -1781,7 +1781,8 @@ async fn execute_background_task(
         let exec = Arc::clone(&agent.exec);
         match tokio::task::spawn_blocking(move || exec.shutdown()).await {
             Ok(Ok(())) => break,
-            Ok(Err(error)) => process_settlement.record_unknown(error),
+            // The registry retains the failed sessions and their individual errors.
+            Ok(Err(_)) => retry.await,
             Err(error) => {
                 process_settlement.record_unknown(format!(
                     "process cleanup ownership lost; external reconciliation required: {error}"
@@ -1791,7 +1792,6 @@ async fn execute_background_task(
                 std::future::pending::<()>().await;
             }
         }
-        retry.await;
     }
     let snapshot = handle.snapshot();
     let messages = snapshot.session.provider_messages();

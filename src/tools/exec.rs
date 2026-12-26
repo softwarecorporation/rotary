@@ -258,16 +258,12 @@ impl ExecRegistry {
         session
             .group
             .try_settle(&self.settlement)
-            .inspect_err(|error| self.settlement.record_unknown(error.clone()))
+            .inspect_err(|error| self.settlement.record_exec_unknown(id, error))
     }
 
     #[cfg(feature = "script")]
     pub(crate) fn finish_protocol(&self, id: &str) -> Result<(), String> {
-        self.kill_if_present(id)?;
-        if self.sessions.lock().is_empty() {
-            self.settlement.clear();
-        }
-        Ok(())
+        self.kill_if_present(id).map(|_| ())
     }
 
     pub fn settlement_control(&self) -> Arc<ProcessSettlementControl> {
@@ -279,28 +275,13 @@ impl ExecRegistry {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let _operation = self.cleanup_operation.lock();
         let sessions = std::mem::take(&mut *self.sessions.lock());
-        let mut pending = HashMap::new();
-        let mut error = None;
-        for (id, mut session) in sessions {
-            drop(session.child.stdin.take());
-            let result = session.group.try_settle(&self.settlement).and_then(|()| {
-                #[cfg(not(unix))]
-                let _ = session.child.kill();
-                finish_session(&mut session).map(|_| ())
-            });
-            if let Err(e) = result {
-                pending.insert(id, session);
-                error = Some(e);
+        let mut result = Ok(());
+        for session in sessions.into_values() {
+            if let Err(error) = self.stop_session(session) {
+                result = Err(error);
             }
         }
-        self.sessions.lock().extend(pending);
-        if let Some(error) = error {
-            self.settlement.record_unknown(error.clone());
-            Err(error)
-        } else {
-            self.settlement.clear();
-            Ok(())
-        }
+        result
     }
 
     pub fn write_stdin(&self, process_id: &str, data: &[u8]) -> Result<usize, String> {
@@ -336,11 +317,7 @@ impl ExecRegistry {
         // Close stdin so readers like `cat`/`python` don't wait forever for EOF.
         drop(session.child.stdin.take());
         let result = finish_session_timeout(&mut session, timeout, &self.settlement);
-        if let Err(error) = &result {
-            self.settlement.record_unknown(error.clone());
-            self.sessions.lock().insert(process_id.into(), session);
-        }
-        result
+        self.retain_if_unsettled(session, result)
     }
 
     pub fn kill(&self, process_id: &str) -> Result<ExecOutput, String> {
@@ -350,20 +327,40 @@ impl ExecRegistry {
 
     fn kill_if_present(&self, process_id: &str) -> Result<Option<ExecOutput>, String> {
         let _operation = self.cleanup_operation.lock();
-        let Some(mut session) = self.sessions.lock().remove(process_id) else {
+        let Some(session) = self.sessions.lock().remove(process_id) else {
             return Ok(None);
         };
+        self.stop_session(session).map(Some)
+    }
+
+    fn stop_session(&self, mut session: ExecSession) -> Result<ExecOutput, String> {
         drop(session.child.stdin.take());
         let result = session.group.try_settle(&self.settlement).and_then(|()| {
             #[cfg(not(unix))]
             let _ = session.child.kill();
             finish_session(&mut session)
         });
+        self.retain_if_unsettled(session, result)
+    }
+
+    fn retain_if_unsettled(
+        &self,
+        session: ExecSession,
+        result: Result<ExecOutput, String>,
+    ) -> Result<ExecOutput, String> {
         if let Err(error) = &result {
-            self.settlement.record_unknown(error.clone());
-            self.sessions.lock().insert(process_id.into(), session);
+            self.settlement
+                .record_exec_unknown(&session.process_id, error);
+            self.sessions
+                .lock()
+                .insert(session.process_id.clone(), session);
+        } else {
+            self.settlement
+                .exec_errors
+                .lock()
+                .remove(&session.process_id);
         }
-        result.map(Some)
+        result
     }
 }
 
@@ -376,11 +373,12 @@ type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync
 /// An error means settlement is unknown. Explicit retries never repeat a signal attempt.
 #[derive(Default)]
 pub struct ProcessSettlementControl {
-    error: Mutex<Option<String>>,
+    owner_error: Mutex<Option<String>>,
     retry: tokio::sync::Notify,
     on_unknown: Mutex<Option<SettlementUnknownCallback>>,
     pub(super) bash_inspection_handler: Mutex<Option<BashInspectionHandler>>,
     // A sibling finishing must not clear another command's explicit recovery gate.
+    exec_errors: Mutex<HashMap<String, String>>,
     pub(super) bash_errors: Mutex<HashMap<u32, String>>,
     #[cfg(test)]
     inspector: Mutex<Option<SettlementInspector>>,
@@ -400,9 +398,10 @@ impl ProcessSettlementControl {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.error
+        self.owner_error
             .lock()
             .clone()
+            .or_else(|| self.exec_errors.lock().values().next().cloned())
             .or_else(|| self.bash_errors.lock().values().next().cloned())
     }
     pub fn retry(&self) {
@@ -421,16 +420,17 @@ impl ProcessSettlementControl {
     }
     pub(crate) fn record_unknown(&self, error: String) {
         let error = self.prepare_error(&error);
-        *self.error.lock() = Some(error);
+        *self.owner_error.lock() = Some(error);
+    }
+    fn record_exec_unknown(&self, id: &str, error: &str) {
+        let error = self.prepare_error(error);
+        self.exec_errors.lock().insert(id.to_owned(), error);
     }
     #[cfg(feature = "builtin-tools")]
     pub(super) fn record_bash_unknown(&self, pid: u32, error: &str) -> String {
         let error = self.prepare_error(error);
         self.bash_errors.lock().insert(pid, error.clone());
         error
-    }
-    pub(crate) fn clear(&self) {
-        *self.error.lock() = None;
     }
     pub(crate) fn on_unknown(&self, callback: impl Fn() + Send + Sync + 'static) {
         *self.on_unknown.lock() = Some(Arc::new(callback));
@@ -1486,6 +1486,30 @@ mod tests {
         *registry.settlement.inspector.lock() = None;
         registry.shutdown().unwrap();
         assert_eq!(result.unwrap().exit_code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retrying_an_exec_clears_only_its_own_settlement_error() {
+        let agent = crate::agent::Agent::new();
+        let first = agent
+            .spawn_exec("/bin/sh", &["-c".into(), "exit 7".into()])
+            .unwrap();
+        let second = agent.spawn_exec("sleep", &["60".into()]).unwrap();
+        let control = agent.exec.settlement_control();
+        control.set_inspector(|pid| Err(format!("inspection unavailable for {pid}")));
+        let first_error = agent.wait_exec(&first.process_id).unwrap_err();
+        agent.kill_exec(&second.process_id).unwrap_err();
+        *control.inspector.lock() = None;
+
+        agent.kill_exec(&second.process_id).unwrap();
+        let pending = agent.process_settlement_error();
+        let output = agent.wait_exec(&first.process_id).unwrap();
+        assert_eq!(output.exit_code, Some(7));
+        assert_eq!(
+            (pending, agent.process_settlement_error()),
+            (Some(first_error), None)
+        );
     }
 
     #[test]
