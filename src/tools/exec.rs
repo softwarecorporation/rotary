@@ -116,11 +116,23 @@ impl ExecRegistry {
     }
 
     pub fn spawn(self: &Arc<Self>, program: &str, args: &[String]) -> Result<ExecProcess, String> {
+        self.spawn_in(program, args, None)
+    }
+
+    pub(crate) fn spawn_in(
+        &self,
+        program: &str,
+        args: &[String],
+        workspace: Option<&std::path::Path>,
+    ) -> Result<ExecProcess, String> {
         let mut sessions = self.sessions.lock();
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("process registry is shutting down".into());
         }
         let mut cmd = Command::new(program);
+        if let Some(root) = workspace {
+            cmd.current_dir(root);
+        }
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -944,7 +956,7 @@ fn execute_exec(ctx: Arc<ToolContext>, args: String) -> ToolResult {
                 return ToolResult::err("exec", "program required");
             };
             let spawn_args = parse_args(&args);
-            match registry.spawn(&program, &spawn_args) {
+            match registry.spawn_in(&program, &spawn_args, Some(&ctx.workspace_root)) {
                 Ok(proc) => {
                     push_lifecycle(
                         &ctx,
@@ -1431,6 +1443,34 @@ mod tests {
         for pid in pids {
             assert_process_stopped(pid);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_resolves_relative_paths_in_the_callers_workspace() {
+        let lead = tempfile::tempdir().unwrap();
+        let worker = tempfile::tempdir().unwrap();
+        std::fs::write(lead.path().join("marker"), "lead").unwrap();
+        std::fs::write(worker.path().join("marker"), "worker").unwrap();
+
+        let mut agent = crate::agent::Agent::new();
+        agent.set_workspace_root(lead.path());
+        let mut ctx = ToolContext::new(worker.path());
+        ctx.exec = Some(Arc::clone(&agent.exec));
+        let spawned = exec_tool(
+            Arc::new(ctx),
+            r#"{"action":"spawn","program":"cat","args":["marker"]}"#.into(),
+        )
+        .await;
+        assert!(!spawned.is_error, "{}", spawned.content);
+        let child: ExecProcess = serde_json::from_str(&spawned.content).unwrap();
+        let direct = agent.spawn_exec("cat", &["marker".into()]).unwrap();
+        let child = agent.wait_exec(&child.process_id).unwrap();
+        let direct = agent.wait_exec(&direct.process_id).unwrap();
+        assert_eq!(
+            (child.stdout.as_str(), direct.stdout.as_str()),
+            ("worker", "lead")
+        );
     }
 
     #[test]

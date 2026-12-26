@@ -1700,7 +1700,7 @@ impl Agent {
         program: &str,
         args: &[String],
     ) -> Result<crate::tools::exec::ExecProcess, String> {
-        let proc = self.exec.spawn(program, args)?;
+        let proc = self.exec.spawn_in(program, args, Some(&self.workspace_root))?;
         self.emit(Event::ProcessStart {
             process_id: proc.process_id.clone(),
             program: program.to_string(),
