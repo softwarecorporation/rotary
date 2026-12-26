@@ -695,39 +695,11 @@ pub(crate) fn exec_grep(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
             Err(e) => return ToolResult::err("grep", e),
         };
 
-        #[cfg(all(feature = "builtin-tools", feature = "fff"))]
+        #[cfg(feature = "builtin-tools")]
         {
-            let workspace_root = ctx.workspace_root.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let root = if full.is_file() {
-                    full.parent().unwrap_or(&workspace_root).to_path_buf()
-                } else {
-                    full
-                };
-                fff_grep(root, &pattern, context)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("search task failed: {e}")));
-
-            match result {
-                Ok(content) => ToolResult::ok("grep", content),
-                Err(e) => ToolResult::err("grep", e),
-            }
-        }
-
-        #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-        {
-            let workspace_root = ctx.workspace_root.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let root = if full.is_file() {
-                    full.parent().unwrap_or(&workspace_root).to_path_buf()
-                } else {
-                    full
-                };
-                stdlib_grep(&root, &pattern, context)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("search task failed: {e}")));
+            let result = tokio::task::spawn_blocking(move || grep(full, &pattern, context))
+                .await
+                .unwrap_or_else(|e| Err(format!("search task failed: {e}")));
 
             match result {
                 Ok(content) => ToolResult::ok("grep", content),
@@ -941,15 +913,21 @@ fn fff_grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<S
     })
 }
 
-#[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-fn stdlib_grep(root: &std::path::Path, pattern: &str, context: usize) -> Result<String, String> {
-    let re = regex::Regex::new(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
+#[cfg(feature = "builtin-tools")]
+fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<String, String> {
+    let meta = root.metadata().map_err(|e| format!("{}: {e}", root.display()))?;
     let mut files = Vec::new();
-    if root.is_file() {
-        files.push(root.to_path_buf());
+    if meta.is_file() {
+        files.push(root);
+    } else if meta.is_dir() {
+        #[cfg(feature = "fff")]
+        return fff_grep(root, pattern, context);
+        #[cfg(not(feature = "fff"))]
+        walk_files(&root, &mut files, 2_000);
     } else {
-        walk_files(root, &mut files, 2_000);
+        return Err(format!("{}: expected a file or directory", root.display()));
     }
+    let re = regex::Regex::new(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
     let mut out = String::new();
     let mut matches = 0usize;
     for path in files {

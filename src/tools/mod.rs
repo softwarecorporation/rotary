@@ -549,10 +549,37 @@ mod tests {
             r#"{"path":"needle.rs","content":"fn find_me() {}\nfn other() {}\n"}"#.to_string(),
         )
         .await;
+        std::fs::write(tmp.path().join("sibling.rs"), "fn find_me_too() {}\n").unwrap();
 
         let grep = fs::exec_grep(ctx.clone(), r#"{"pattern":"find_me"}"#.to_string()).await;
         assert!(!grep.is_error, "{}", grep.content);
-        assert!(grep.content.contains("find_me"), "{}", grep.content);
+        assert!(grep.content.contains("find_me()"), "{}", grep.content);
+        assert!(grep.content.contains("find_me_too()"), "{}", grep.content);
+
+        let file = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"find_me","path":"needle.rs","context":1}"#.to_string(),
+        )
+        .await;
+        assert!(!file.is_error, "{}", file.content);
+        assert!(file.content.contains("find_me()"), "{}", file.content);
+        assert!(file.content.contains("other()"), "{}", file.content);
+        assert!(!file.content.contains("sibling.rs"), "{}", file.content);
+
+        let miss = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"find_me_.*","path":"needle.rs"}"#.to_string(),
+        )
+        .await;
+        assert!(!miss.is_error, "{}", miss.content);
+        assert_eq!(miss.content, "(no matches)");
+
+        let missing = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"find_me","path":"absent.rs"}"#.to_string(),
+        )
+        .await;
+        assert!(missing.is_error && missing.content.contains("absent.rs"));
 
         let find = fs::exec_find(ctx, r#"{"pattern":"needle.rs"}"#.to_string()).await;
         assert!(!find.is_error, "{}", find.content);
