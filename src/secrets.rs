@@ -174,14 +174,15 @@ impl Redactor {
         for custom in &self.config.custom_patterns {
             find_custom(text, custom, &mut matches);
         }
-        // Sort by start offset; drop overlaps keeping earlier/longer spans.
+        // Keep the first label, but cover the entire span of overlapping matches.
         matches.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         let mut filtered: Vec<SecretMatch> = Vec::new();
         for m in matches {
-            if filtered.last().is_some_and(|prev| m.start < prev.end) {
-                continue;
+            if let Some(prev) = filtered.last_mut().filter(|prev| m.start < prev.end) {
+                prev.end = prev.end.max(m.end);
+            } else {
+                filtered.push(m);
             }
-            filtered.push(m);
         }
         filtered
     }
@@ -228,31 +229,18 @@ fn find_prefix_runs(
     pattern: SecretPattern,
     out: &mut Vec<SecretMatch>,
 ) {
-    let mut search_from = 0usize;
-    while search_from <= text.len() {
-        let mut found_any = false;
-        for &prefix in prefixes {
-            let Some(start) = text[search_from..].find(prefix) else {
-                continue;
-            };
-            let abs = search_from + start;
-            let body_start = abs + prefix.len();
+    for &prefix in prefixes {
+        for (start, _) in text.match_indices(prefix) {
+            let body_start = start + prefix.len();
             let run = run_len_at(text, body_start, pred);
             if run >= min_run {
-                let end = body_start + run;
                 out.push(SecretMatch {
                     pattern,
-                    start: abs,
-                    end,
+                    start,
+                    end: body_start + run,
                     redacted: pattern.redacted(),
                 });
-                search_from = end;
-                found_any = true;
-                break;
             }
-        }
-        if !found_any {
-            search_from = next_char_boundary(text, search_from);
         }
     }
 }
@@ -545,6 +533,24 @@ mod tests {
         let r = Redactor::new();
         let body = "sk-short";
         assert_eq!(r.redact(body), "sk-short");
+    }
+
+    #[test]
+    fn redacts_mixed_prefixes_in_text_order() {
+        let key = "a".repeat(20);
+        let token = "b".repeat(36);
+        let text = format!("界xai-{key} sk-{key}…ghr_{token} ghp_{token}!");
+        assert_eq!(
+            Redactor::new().redact(&text),
+            "界[REDACTED:api-key] [REDACTED:api-key]…[REDACTED:github-token] [REDACTED:github-token]!"
+        );
+    }
+
+    #[test]
+    fn redacts_the_entire_range_of_overlapping_prefixes() {
+        let key = "a".repeat(20);
+        let text = format!("xai-{key}sk-{key}!");
+        assert_eq!(Redactor::new().redact(&text), "[REDACTED:api-key]!");
     }
 
     #[test]
