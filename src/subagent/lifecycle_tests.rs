@@ -607,7 +607,9 @@ async fn worker_inherits_the_shell_inspection_retry_without_repeating_the_comman
     parent
         .exec
         .settlement_control()
-        .set_bash_inspection_retry_handler(|_| panic!("transient failure reported"));
+        .set_bash_inspection_backoff(&[Duration::ZERO, Duration::from_millis(20)], |_| {
+            panic!("transient failure reported")
+        });
     let tools = ToolRegistry::new();
     crate::tools::register_builtin_tools(&tools);
     let mut worker = build_child_agent(
@@ -619,9 +621,9 @@ async fn worker_inherits_the_shell_inspection_retry_without_repeating_the_comman
         &SubagentConfig::default(),
         &root,
     );
-    let first = std::sync::atomic::AtomicBool::new(true);
+    let inspections = std::sync::atomic::AtomicUsize::new(0);
     worker.exec.settlement_control().set_inspector(move |_| {
-        if first.swap(false, Ordering::SeqCst) {
+        if inspections.fetch_add(1, Ordering::SeqCst) < 2 {
             Err("temporary inspection failure".into())
         } else {
             Ok(true)

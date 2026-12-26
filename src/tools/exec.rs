@@ -365,7 +365,7 @@ impl ExecRegistry {
 }
 
 type SettlementUnknownCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub(crate) type BashInspectionHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub(crate) type BashInspectionHandler = (Arc<[Duration]>, Arc<dyn Fn(String) + Send + Sync>);
 #[cfg(test)]
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
 
@@ -395,7 +395,18 @@ impl ProcessSettlementControl {
         &self,
         callback: impl Fn(String) + Send + Sync + 'static,
     ) {
-        *self.bash_inspection_handler.lock() = Some(Arc::new(callback));
+        self.set_bash_inspection_backoff(&[Duration::ZERO], callback);
+    }
+
+    /// Retry failed inspections of the same owned process group, never the command.
+    /// Each bash command (including delegated ones) gets its own delay sequence.
+    /// On exhaustion, report the redacted error once inline and wait for `retry()`.
+    pub fn set_bash_inspection_backoff(
+        &self,
+        delays: &[Duration],
+        callback: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        *self.bash_inspection_handler.lock() = Some((delays.into(), Arc::new(callback)));
     }
 
     pub fn error(&self) -> Option<String> {

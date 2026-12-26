@@ -450,12 +450,13 @@ async fn wait_and_drain(
     // Never reap the direct child before the owned group is proved stopped.
     let pid = child.id().ok_or("direct child ownership unavailable")?;
     let mut group = crate::tools::exec::OwnedProcessGroup::new(pid);
-    let mut handler = ctx
+    let handler = ctx
         .process_settlement
         .bash_inspection_handler
         .lock()
         .clone();
-    let mut retried = false;
+    let mut delays = handler.iter().flat_map(|(delays, _)| delays.iter());
+    let mut report = handler.as_ref().map(|(_, report)| report);
     loop {
         if stop_reason.is_none() {
             if ctx.cancellation.is_canceled() {
@@ -489,16 +490,25 @@ async fn wait_and_drain(
                             .await;
                     }
                     Err(error) => {
-                        if !retried && handler.is_some() {
+                        if let Some(&delay) = delays.next() {
                             // Keep the same unreaped child and the group's signal history.
-                            retried = true;
+                            if delay.is_zero() {
+                                continue;
+                            }
+                            let wait = tokio::time::sleep(delay);
+                            if stopping {
+                                wait.await;
+                            } else {
+                                let wait = ctx.cancellation.run(wait);
+                                let _ = tokio::time::timeout_at(deadline, wait).await;
+                            }
                             continue;
                         }
                         let retry = ctx.process_settlement.retry_notice();
                         tokio::pin!(retry);
                         retry.as_mut().enable();
                         let error = ctx.process_settlement.record_bash_unknown(pid, &error);
-                        if let Some(report) = handler.take() {
+                        if let Some(report) = report.take() {
                             report(error);
                         }
                         retry.await;

@@ -724,6 +724,77 @@ mod tests {
 
     #[cfg(all(unix, feature = "builtin-tools"))]
     #[tokio::test]
+    async fn bash_reinspection_preserves_timeout_output_without_repeating_the_signal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let failures = AtomicUsize::new(0);
+        control.set_inspector(move |_| {
+            if failures.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err("inspector busy".into())
+            } else {
+                Ok(true)
+            }
+        });
+        control.set_bash_inspection_backoff(&[Duration::ZERO, Duration::from_millis(20)], |_| {
+            panic!("gave up before recovery")
+        });
+        let args = r#"{"command":"echo once >> runs; printf started; sleep 10","timeout":1}"#;
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            fs::exec_bash(ctx.clone(), args.into()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error && result.content.contains("timed out"));
+        assert!(result.content.contains("started"));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("runs")).unwrap(),
+            "once\n"
+        );
+        assert_eq!(control.signal_count(), 1);
+        assert!(control.error().is_none());
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn bash_inspection_backoff_does_not_delay_cancellation_or_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        for cancel in [true, false] {
+            let source = cancellation_token::CancellationTokenSource::new();
+            let mut ctx = ToolContext::new(".");
+            ctx.cancellation = source.token();
+            let first = AtomicBool::new(true);
+            ctx.process_settlement.set_inspector(move |_| {
+                if !first.swap(false, Ordering::SeqCst) {
+                    return Ok(true);
+                }
+                if cancel {
+                    source.cancel();
+                }
+                Err("inspector busy".into())
+            });
+            ctx.process_settlement
+                .set_bash_inspection_backoff(&[Duration::from_secs(30)], |_| panic!());
+            let args = r#"{"command":"exit 0","timeout":1}"#;
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                fs::exec_bash(Arc::new(ctx), args.into()),
+            )
+            .await
+            .unwrap();
+            let reason = if cancel { "cancelled" } else { "timed out" };
+            assert!(result.is_error && result.content.contains(reason));
+        }
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
     async fn bash_sibling_success_preserves_pending_explicit_retry() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let tmp = TempDir::new().unwrap();
