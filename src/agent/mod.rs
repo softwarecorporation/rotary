@@ -411,11 +411,41 @@ struct BackgroundQueue {
 type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
 
 #[derive(Default)]
-struct TodoAnchor {
-    index: usize,
-    state: String,
+struct RequestOverlays {
+    todo: OverlayAnchor,
+    verification: OverlayAnchor,
+    last_check: Option<Arc<feedback::Summary>>,
     // Background results also use the user role. Count actual deliveries, not markup.
     background_results: usize,
+}
+
+#[derive(Default)]
+struct OverlayAnchor {
+    index: usize,
+    content: String,
+    background_results: usize,
+}
+
+impl OverlayAnchor {
+    /// Keep unchanged state in the cached prefix. Re-anchor after steering or a
+    /// changed projection, never between a tool call and its results.
+    fn insert(&mut self, messages: &mut Vec<Message>, content: String, background_results: usize) {
+        if self.content != content
+            || messages
+                .get(self.index)
+                .is_none_or(|m| m.role != Role::Assistant)
+            || messages[self.index..]
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .count()
+                != background_results - self.background_results
+        {
+            self.index = messages.len();
+            self.content.clone_from(&content);
+            self.background_results = background_results;
+        }
+        messages.insert(self.index, Message::user(content));
+    }
 }
 
 impl Drop for BackgroundQueue {
@@ -1590,26 +1620,31 @@ impl Agent {
         messages
     }
 
-    /// Keep unchanged todo state at its first request boundary within this turn.
-    /// Moving it past each tool result defeats append-only provider caching.
-    fn request_messages_with_todo_state(&self, anchor: &mut TodoAnchor) -> Vec<Message> {
+    fn request_messages_with_overlays(&self, overlays: &mut RequestOverlays) -> Vec<Message> {
         let mut messages = self.request_messages();
         if self.todo_config.is_some() {
             let state = serde_json::to_string(&*self.todo_state.read()).unwrap_or_default();
             let overlay = format!(
                 "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
             );
-            // Re-anchor after steering or a changed projection. Never split tool results.
-            if anchor.state != state
-                || messages.get(anchor.index).is_none_or(|m| m.role != Role::Assistant)
-                || messages[anchor.index..].iter().filter(|m| m.role == Role::User).count()
-                    != anchor.background_results
-            {
-                *anchor = TodoAnchor { index: messages.len(), state, background_results: 0 };
-            }
-            messages.insert(anchor.index, Message::user(overlay));
+            overlays
+                .todo
+                .insert(&mut messages, overlay, overlays.background_results);
         }
-        self.append_verification_state(&mut messages);
+        if let Some((check, overlay)) = self.verification_state() {
+            // A new check can produce identical counts. Keep it after its own tool result.
+            if overlays
+                .last_check
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &check))
+            {
+                overlays.verification = OverlayAnchor::default();
+                overlays.last_check = Some(check);
+            }
+            overlays
+                .verification
+                .insert(&mut messages, overlay, overlays.background_results);
+        }
         messages
     }
 
@@ -1999,7 +2034,7 @@ impl Agent {
         // Backgrounded tool calls for this turn. Dropped (aborted) on early
         // error paths; drained before the turn completes.
         let mut background = BackgroundQueue::new();
-        let mut todo_anchor = TodoAnchor::default();
+        let mut overlays = RequestOverlays::default();
 
         for iteration in 0..self.max_tool_iterations {
             if let Some(reason) = self.check_budget() {
@@ -2014,7 +2049,7 @@ impl Agent {
             // last model round, so this round sees them.
             for result in background.reap_finished() {
                 self.deliver_background_result(&ctx, result);
-                todo_anchor.background_results += 1;
+                overlays.background_results += 1;
             }
 
             let mut base_system =
@@ -2062,7 +2097,7 @@ impl Agent {
             #[cfg(feature = "providers")]
             let mut messages = Vec::new();
             #[cfg(not(feature = "providers"))]
-            let messages = self.request_messages_with_todo_state(&mut todo_anchor);
+            let messages = self.request_messages_with_overlays(&mut overlays);
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -2110,7 +2145,7 @@ impl Agent {
                                         }
                                     }
                                 }
-                                messages = self.request_messages_with_todo_state(&mut todo_anchor);
+                                messages = self.request_messages_with_overlays(&mut overlays);
                                 if let Some(warning) = warning {
                                     messages.push(Message::user(warning));
                                 }
@@ -2284,7 +2319,7 @@ impl Agent {
                 if !background.is_empty() {
                     for result in background.drain_all().await {
                         self.deliver_background_result(&ctx, result);
-                        todo_anchor.background_results += 1;
+                        overlays.background_results += 1;
                     }
                     continue;
                 }
@@ -5772,6 +5807,55 @@ mod tests {
         assert_eq!(requests[1].last().unwrap().role, Role::Tool);
     }
 
+    #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn verification_preserves_the_provider_prefix_until_an_edit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let cargo = root.path().join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut agent = Agent::new();
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        agent.set_policy(Policy::full_access());
+        agent.set_workspace_root(root.path());
+        agent.set_todo_config(TodoConfig::default());
+        agent.set_feedback_enabled(true);
+        for (name, args) in [
+            ("bash", r#"{"command":"PATH=. cargo check"}"#),
+            ("read", r#"{"path":"cargo"}"#),
+            ("bash", r#"{"command":"PATH=. cargo check -q"}"#),
+            ("write", r#"{"path":"other","content":"changed"}"#),
+        ] {
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            agent.set_provider(Arc::new(AsyncTurnProvider {
+                call: ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: args.into(),
+                },
+                rounds: Default::default(),
+                seen: seen.clone(),
+            }));
+            agent.prompt(name).await.unwrap();
+            let requests = seen.lock();
+            let states: Vec<_> = requests[1]
+                .iter()
+                .filter(|s| s.starts_with("[verification state]"))
+                .collect();
+            assert_eq!(states.len(), 1);
+            let expected = if name == "write" { "stale" } else { "fresh" };
+            assert!(states[0].contains(&format!(r#""freshness":"{expected}""#)));
+            if name == "read" {
+                assert!(requests[1].starts_with(&requests[0]));
+            } else {
+                assert_eq!(requests[1].last().unwrap(), states[0]);
+            }
+        }
+    }
+
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn steering_that_quotes_background_output_still_precedes_the_todo_state() {
@@ -7089,7 +7173,7 @@ mod tests {
         };
         assert!(!agent.execute_tools_sync(&[search], &ctx, None).await[0].is_error);
         assert!(agent
-            .request_messages_with_todo_state(&mut TodoAnchor::default())
+            .request_messages_with_overlays(&mut RequestOverlays::default())
             .iter()
             .any(|m| m.content.contains(r#""freshness":"fresh""#)));
         std::fs::write(file, "new").unwrap();

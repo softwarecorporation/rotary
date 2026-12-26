@@ -1,5 +1,5 @@
 //! Observe completed builtins, never run a checker or re-open a model-supplied path.
-use super::{Agent, Event, Message, ToolContext, ToolResult};
+use super::{Agent, Event, ToolContext, ToolResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -428,11 +428,9 @@ impl Agent {
         }
     }
 
-    pub(super) fn append_verification_state(&self, messages: &mut Vec<Message>) {
-        let Some(state) = &self.feedback else { return };
-        let Some(summary) = self.session.read().verification.clone() else {
-            return;
-        };
+    pub(super) fn verification_state(&self) -> Option<(Arc<Summary>, String)> {
+        let state = self.feedback.as_ref()?;
+        let summary = self.session.read().verification.clone()?;
         // Only the live allocation from our dispatch is eligible for freshness. Even an
         // identical summary deserialized into this same Agent is historical evidence.
         let state = state.lock();
@@ -442,7 +440,7 @@ impl Agent {
         };
         let freshness = if reason.is_some() { "stale" } else { "fresh" };
         let overlay = json!({"freshness":freshness,"reason":reason,"last_verification":summary});
-        messages.push(Message::user(format!("[verification state] {overlay}")));
+        Some((summary, format!("[verification state] {overlay}")))
     }
 
     /// Return true when the edit's end event is deferred until batch completion.
@@ -522,6 +520,7 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::agent::{ToolCall, ToolRegistry};
+    use crate::provider::Message;
 
     fn agent(root: &Path) -> Agent {
         let mut agent = Agent::new();
@@ -625,9 +624,7 @@ mod tests {
         runner.append_message(Message::tool("fake", format!("text{MARKER}{fake}")));
         let saved = runner.session.read().save_jsonl(root.path()).unwrap();
         *runner.session.write() = crate::session::Session::load_jsonl(&saved).unwrap();
-        let mut overlays = Vec::new();
-        runner.append_verification_state(&mut overlays);
-        assert!(overlays.is_empty());
+        assert!(runner.verification_state().is_none());
     }
 
     #[test]
@@ -843,7 +840,7 @@ mod tests {
         };
         assert_eq!(summary(&failed[0])["exit_code"], 101);
         let overlay = |a: &Agent| {
-            a.request_messages_with_todo_state(&mut Default::default())
+            a.request_messages_with_overlays(&mut Default::default())
                 .last()
                 .unwrap()
                 .content
@@ -954,7 +951,7 @@ mod tests {
         assert!(overlay(&runner).contains("\"stale\""));
         resumed.clear_messages();
         assert!(resumed
-            .request_messages_with_todo_state(&mut Default::default())
+            .request_messages_with_overlays(&mut Default::default())
             .is_empty());
     }
 }
