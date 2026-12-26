@@ -1790,23 +1790,26 @@ async fn execute_background_task(
     }
     let snapshot = handle.snapshot();
     let messages = snapshot.session.provider_messages();
-    let redactor = crate::secrets::Redactor::new();
+    // The loop can return Ok after spending its last step on a tool call.
+    let answer = messages.last().filter(|m| {
+        m.role == crate::provider::Role::Assistant
+            && m.tool_calls.is_empty()
+            && !m.content.trim().is_empty()
+    });
     let mut result = SubagentResult {
-        output: messages
-            .iter()
-            .rev()
-            .find(|m| m.role == crate::provider::Role::Assistant)
-            .map(|m| m.content.clone())
-            .unwrap_or_default(),
+        output: answer.map(|m| m.content.clone()).unwrap_or_default(),
         files_modified: vec![],
         tool_calls: messages
             .iter()
             .filter(|m| m.role == crate::provider::Role::Tool)
             .count(),
-        error: if stopping {
-            Some("cancelled".into())
-        } else {
-            prompt_result.err().map(|e| redactor.redact(&e.to_string()))
+        error: match prompt_result {
+            Err(e) => Some(crate::secrets::Redactor::new().redact(&e.to_string())),
+            Ok(()) if answer.is_none() => Some(format!(
+                "incomplete worker: no final response (max_steps={}); check for changes before retrying",
+                agent.max_tool_iterations
+            )),
+            Ok(()) => None,
         },
         cost: agent.total_cost(),
         duration_seconds: started.elapsed().as_secs(),

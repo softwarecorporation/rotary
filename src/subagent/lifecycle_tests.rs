@@ -383,6 +383,35 @@ fn gated_manager() -> GateFixture {
 }
 
 #[tokio::test]
+async fn a_worker_needs_a_final_answer_before_its_step_limit() {
+    let (mut manager, _, release, _, _) = gated_manager();
+    release.add_permits(2);
+    for max_steps in [1, 2] {
+        let worker = manager
+            .spawn_background(
+                SubagentConfig {
+                    max_steps,
+                    ..SubagentConfig::default()
+                },
+                "read once and report",
+                Path::new("."),
+            )
+            .unwrap();
+        let result = settled(&worker).await;
+        assert_eq!(result.tool_calls, 1);
+        if max_steps == 1 {
+            assert_eq!(worker.status(), SubagentStatus::Failed);
+            assert!(result.error.unwrap().contains("no final response"));
+            assert!(result.output.is_empty());
+        } else {
+            assert_eq!(worker.status(), SubagentStatus::Completed);
+            assert_eq!(result.error, None);
+            assert_eq!(result.output, "completed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn two_children_receive_only_their_own_accepted_steering() {
     let (mut manager, started, release, _, requests) = gated_manager();
     let a = manager
