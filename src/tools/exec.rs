@@ -478,6 +478,17 @@ impl OwnedProcessGroup {
         }
         #[cfg(unix)]
         {
+            // A live direct child rules out settlement even after both pipes
+            // close. On exit or an inconclusive poll, still check descendants.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(pid) = i32::try_from(self.pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                if child_exited(pid) == Ok(false) {
+                    return Ok(false);
+                }
+            }
             #[cfg(test)]
             let injected = control.inspector.lock().clone();
             #[cfg(test)]
@@ -868,16 +879,7 @@ fn finish_session_timeout(
             ));
             return Ok(output);
         }
-        // A live child rules out settlement. On exit or an inconclusive poll,
-        // check for descendants even if they closed or redirected both pipes.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let may_have_exited =
-            child_exited(rustix::process::Pid::from_child(&session.child)).unwrap_or(true);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let may_have_exited = true;
-        if may_have_exited
-            && session.group.observe(control, Duration::from_millis(500))?
-            && readers_finished(session)
+        if session.group.observe(control, Duration::from_millis(500))? && readers_finished(session)
         {
             return finish_session(session);
         }

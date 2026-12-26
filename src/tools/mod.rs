@@ -661,6 +661,29 @@ mod tests {
         assert!(result.content.contains("timed out"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn redirected_bash_survives_inspector_unavailability_while_running() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let done = tmp.path().join("done");
+        ctx.process_settlement.set_inspector(move |_| {
+            if done.exists() {
+                Ok(true)
+            } else {
+                Err("process inspection command timed out".into())
+            }
+        });
+        let args = r#"{"command":"exec >/dev/null 2>&1; sleep 0.2; touch done; exit 23"}"#;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fs::exec_bash(ctx, args.into()),
+        )
+        .await
+        .expect("the live shell did not need an explicit cleanup retry");
+        assert_eq!(result.content.trim(), "(exit code: 23)");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_inspection_retry_is_local_to_each_command() {
