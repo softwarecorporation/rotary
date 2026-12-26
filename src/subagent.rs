@@ -113,9 +113,9 @@ pub struct SubagentBudget {
 /// Obtain a snapshot from [`Agent::subagent_authority`]. A manager configured
 /// with [`SubagentManager::with_authority`] applies it to every child, carrying
 /// host policy, custom authorization and approval gates, sandboxing, active
-/// scope, and the parent's remaining budget. Child configuration can only
-/// narrow that authority. Workers inherit the feedback setting, never the
-/// parent's verification history.
+/// scope, model prices and the parent's remaining budget. Child configuration
+/// can only narrow that authority. Workers inherit the feedback setting, never
+/// the parent's verification history.
 ///
 /// A manager without this snapshot remains a host-owned capability: its
 /// explicit [`SubagentConfig`] is authoritative for backward compatibility.
@@ -135,6 +135,7 @@ pub struct SubagentAuthority {
     pub(crate) os_sandbox: Option<Arc<crate::sandbox::OsSandboxRunner>>,
     pub(crate) os_sandbox_failed: bool,
     pub(crate) budget: Option<AgentBudget>,
+    pub(crate) pricing_registry: crate::cost::PricingRegistry,
     pub(crate) max_tool_iterations: usize,
     pub(crate) feedback_enabled: bool,
 }
@@ -262,6 +263,7 @@ pub struct SubagentResult {
     /// Error message if the subagent failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Estimated USD for this worker only. Unpriced models contribute zero.
     #[serde(default)]
     pub cost: f64,
     #[serde(default)]
@@ -1993,10 +1995,20 @@ mod tests {
                     arguments: r#"{"prompt":"child task","isolate":false}"#.into(),
                 })
             } else {
-                crate::provider::StreamEvent::Done
+                crate::provider::StreamEvent::Delta("Done".into())
+            };
+            let usage = crate::cost::TokenUsage {
+                input_tokens: if matches!(event, crate::provider::StreamEvent::ToolCall(_)) {
+                    125_000
+                } else {
+                    0
+                },
+                output_tokens: 1,
+                ..Default::default()
             };
             Ok(Box::new(futures::stream::iter([
                 Ok(event),
+                Ok(crate::provider::StreamEvent::Usage(usage)),
                 Ok(crate::provider::StreamEvent::Done),
             ])))
         }
@@ -2630,6 +2642,48 @@ mod tests {
         let result = handle.result().expect("result");
         assert!(result.output.contains("do the thing"));
         assert_eq!(result.tool_calls, 0);
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn worker_budget_uses_host_prices_and_deducts_the_delegating_call() {
+        let workspace = tempfile::tempdir().unwrap();
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        let manager = SubagentManager::new().with_model("worker-model");
+        let mut parent = Agent::new();
+        parent.set_workspace_root(workspace.path());
+        parent.set_policy(Policy::full_access());
+        parent.set_tools(tools);
+        parent.set_subagent_manager(manager.clone(), None);
+        parent.set_provider(Arc::new(DelegatingProvider {
+            parent_spawned: AtomicUsize::new(0),
+            child_write_emitted: AtomicUsize::new(0),
+        }));
+        parent.set_model("lead-model");
+        for (model, price) in [("lead-model", 5.0), ("worker-model", 4.0)] {
+            parent
+                .pricing_registry
+                .register(model, crate::cost::ModelPricing::new(price, 0.0));
+        }
+        parent.set_budget(AgentBudget {
+            max_cost: Some(1.0),
+            ..AgentBudget::default()
+        });
+
+        parent.prompt("parent task").await.unwrap();
+        let worker = manager.list().pop().expect("delegated worker");
+        let result = worker.wait().await;
+        assert_eq!(parent.total_cost(), 0.625);
+        assert_eq!(result.cost, 0.50);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("cost budget exceeded")),
+            "{result:?}"
+        );
+        assert!(!workspace.path().join("blocked.txt").exists());
     }
 
     #[cfg(feature = "providers")]

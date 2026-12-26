@@ -338,7 +338,7 @@ pub fn register_spawn_agent_tool(registry: &ToolRegistry, manager: Arc<Mutex<Sub
     registry.register(
         ToolDefinition::new_boxed(
             "list_subagents",
-            "List this session's subagents, status and completed results. A null result means it is still running.",
+            "List this session's subagents, status and completed results. A null result means work is pending. Cost estimates exclude descendants and report zero when prices are unknown.",
             r#"{"type":"object","properties":{}}"#,
             Box::new(move |ctx, args| {
                 let manager = Arc::clone(&list_manager);

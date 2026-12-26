@@ -1074,6 +1074,7 @@ impl Agent {
             os_sandbox: self.os_sandbox.clone(),
             os_sandbox_failed: self.os_sandbox_failed,
             budget: self.remaining_subagent_budget(),
+            pricing_registry: self.pricing_registry.clone(),
             max_tool_iterations: self.max_tool_iterations,
             feedback_enabled: self.feedback.is_some(),
         }
@@ -1102,6 +1103,7 @@ impl Agent {
         self.os_sandbox = authority.os_sandbox.clone();
         self.os_sandbox_failed = authority.os_sandbox_failed;
         self.budget = budget;
+        self.pricing_registry.clone_from(&authority.pricing_registry);
         self.max_tool_iterations = max_tool_iterations.max(1);
         self.set_feedback_enabled(authority.feedback_enabled);
         self.refresh_system_prompt();
@@ -2716,7 +2718,13 @@ impl Agent {
                     results[idx] = Some(result);
                     continue;
                 }
-                let ctx = Arc::clone(ctx);
+                let mut ctx = Arc::clone(ctx);
+                // The turn context predates the response that requested this worker.
+                if self.budget.is_some() && normalize_tool_name(&call.name) == "spawn_agent" {
+                    if let Some(authority) = &mut Arc::make_mut(&mut ctx).subagent_authority {
+                        authority.budget = self.remaining_subagent_budget();
+                    }
+                }
                 let synthetic = self.progressive_mcp.is_some()
                     && progressive_mcp::is_synthetic(&self.tools, normalize_tool_name(&call.name));
                 let capture = if self.feedback.is_some() && !synthetic {
