@@ -484,14 +484,7 @@ async fn wait_and_drain(
             Ok((owned, result)) => {
                 group = owned;
                 match result {
-                    Ok(true) => {
-                        if retried {
-                            ctx.process_settlement.bash_errors.lock().remove(&pid);
-                        } else {
-                            ctx.process_settlement.clear();
-                        }
-                        break;
-                    }
+                    Ok(true) => break,
                     Ok(false) => {
                         let _ = ctx
                             .cancellation
@@ -507,43 +500,36 @@ async fn wait_and_drain(
                         let retry = ctx.process_settlement.retry_notice();
                         tokio::pin!(retry);
                         retry.as_mut().enable();
-                        if retried {
-                            let error = crate::secrets::Redactor::new().redact(&error);
-                            ctx.process_settlement
-                                .bash_errors
-                                .lock()
-                                .insert(pid, error.clone());
-                            if let Some(report) = handler.take() {
-                                report(error);
-                            }
-                        } else {
-                            ctx.process_settlement.record_unknown(error);
+                        let error = ctx.process_settlement.record_bash_unknown(pid, &error);
+                        if let Some(report) = handler.take() {
+                            report(error);
                         }
                         retry.await;
                     }
                 }
             }
             Err(error) => {
-                ctx.process_settlement.record_unknown(format!(
-                    "process cleanup ownership lost; external reconciliation required: {error}"
-                ));
+                ctx.process_settlement.record_bash_unknown(
+                    pid,
+                    &format!("process cleanup ownership lost; external reconciliation required: {error}"),
+                );
                 std::future::pending::<()>().await;
                 return Err("process cleanup ownership lost".into());
             }
         }
     }
     let exit_code = loop {
-        let retry = ctx.process_settlement.retry_notice();
-        tokio::pin!(retry);
-        retry.as_mut().enable();
         match child.wait().await {
             Ok(status) => {
-                ctx.process_settlement.clear();
+                ctx.process_settlement.bash_errors.lock().remove(&pid);
                 break status.code().unwrap_or(-1);
             }
             Err(error) => {
+                let retry = ctx.process_settlement.retry_notice();
+                tokio::pin!(retry);
+                retry.as_mut().enable();
                 ctx.process_settlement
-                    .record_unknown(format!("direct child reaping unconfirmed: {error}"));
+                    .record_bash_unknown(pid, &format!("direct child reaping unconfirmed: {error}"));
                 retry.await;
             }
         }

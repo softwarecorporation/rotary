@@ -682,6 +682,37 @@ mod tests {
         assert!(control.error().is_none());
     }
 
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn bash_sibling_success_preserves_pending_explicit_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let first = AtomicBool::new(true);
+        control.set_inspector(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                Err("inspection pending".into())
+            } else {
+                Ok(true)
+            }
+        });
+        let run = || fs::exec_bash(ctx.clone(), r#"{"command":"echo ok"}"#.into());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let waiting = tokio::spawn(run());
+            while control.error().is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!run().await.is_error);
+            assert_eq!(control.error().as_deref(), Some("inspection pending"));
+            control.retry();
+            assert!(!waiting.await.unwrap().is_error);
+            assert!(control.error().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_persistent_failures_report_once_and_keep_each_group_until_recovery() {

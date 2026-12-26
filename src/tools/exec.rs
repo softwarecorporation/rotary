@@ -410,14 +410,24 @@ impl ProcessSettlementControl {
             self.retry.notify_one();
         }
     }
-    pub(crate) fn record_unknown(&self, error: String) {
+    fn prepare_error(&self, error: &str) -> String {
+        // Publish uncertainty only after the worker is Stopping. A concurrent
+        // snapshot may see Stopping without details, never Running with unknown cleanup.
         let callback = self.on_unknown.lock().clone();
         if let Some(callback) = callback {
             callback();
         }
-        // Publish uncertainty only after the worker is Stopping. A concurrent
-        // snapshot may see Stopping without details, never Running with unknown cleanup.
-        *self.error.lock() = Some(crate::secrets::Redactor::new().redact(&error));
+        crate::secrets::Redactor::new().redact(error)
+    }
+    pub(crate) fn record_unknown(&self, error: String) {
+        let error = self.prepare_error(&error);
+        *self.error.lock() = Some(error);
+    }
+    #[cfg(feature = "builtin-tools")]
+    pub(super) fn record_bash_unknown(&self, pid: u32, error: &str) -> String {
+        let error = self.prepare_error(error);
+        self.bash_errors.lock().insert(pid, error.clone());
+        error
     }
     pub(crate) fn clear(&self) {
         *self.error.lock() = None;
