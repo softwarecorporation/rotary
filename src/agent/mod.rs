@@ -1075,6 +1075,7 @@ impl Agent {
             os_sandbox_failed: self.os_sandbox_failed,
             budget: self.remaining_subagent_budget(),
             max_tool_iterations: self.max_tool_iterations,
+            feedback_enabled: self.feedback.is_some(),
         }
     }
 
@@ -1102,6 +1103,7 @@ impl Agent {
         self.os_sandbox_failed = authority.os_sandbox_failed;
         self.budget = budget;
         self.max_tool_iterations = max_tool_iterations.max(1);
+        self.set_feedback_enabled(authority.feedback_enabled);
         self.refresh_system_prompt();
     }
 

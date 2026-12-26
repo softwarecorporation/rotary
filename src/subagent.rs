@@ -114,7 +114,8 @@ pub struct SubagentBudget {
 /// with [`SubagentManager::with_authority`] applies it to every child, carrying
 /// host policy, custom authorization and approval gates, sandboxing, active
 /// scope, and the parent's remaining budget. Child configuration can only
-/// narrow that authority.
+/// narrow that authority. Workers inherit the feedback setting, never the
+/// parent's verification history.
 ///
 /// A manager without this snapshot remains a host-owned capability: its
 /// explicit [`SubagentConfig`] is authoritative for backward compatibility.
@@ -135,6 +136,7 @@ pub struct SubagentAuthority {
     pub(crate) os_sandbox_failed: bool,
     pub(crate) budget: Option<AgentBudget>,
     pub(crate) max_tool_iterations: usize,
+    pub(crate) feedback_enabled: bool,
 }
 
 impl std::fmt::Debug for SubagentAuthority {
@@ -151,6 +153,7 @@ impl std::fmt::Debug for SubagentAuthority {
             .field("os_sandbox_failed", &self.os_sandbox_failed)
             .field("budget", &self.budget)
             .field("max_tool_iterations", &self.max_tool_iterations)
+            .field("feedback_enabled", &self.feedback_enabled)
             .finish()
     }
 }
@@ -2627,6 +2630,25 @@ mod tests {
         let result = handle.result().expect("result");
         assert!(result.output.contains("do the thing"));
         assert_eq!(result.tool_calls, 0);
+    }
+
+    #[cfg(feature = "providers")]
+    #[test]
+    fn worker_feedback_counts_down_its_own_response_limit() {
+        let mut parent = Agent::new();
+        for enabled in [false, true] {
+            parent.set_feedback_enabled(enabled);
+            let mut manager = test_manager().with_authority(parent.subagent_authority());
+            let mut worker = config("worker");
+            worker.max_steps = 1;
+            let handle = manager.spawn(worker, "check", Path::new(".")).unwrap();
+            let reply = handle.result().unwrap().output;
+            if enabled {
+                assert!(reply.contains("this one: 1. This is the final response"));
+            } else {
+                assert_eq!(reply, "check");
+            }
+        }
     }
 
     #[cfg(feature = "providers")]

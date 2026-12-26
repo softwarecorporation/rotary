@@ -413,7 +413,8 @@ pub(super) struct State {
 }
 
 impl Agent {
-    /// Opt into post-edit syntax checks and summaries of explicit bash checks.
+    /// Opt into response countdowns, post-edit syntax checks and summaries of
+    /// explicit bash checks for this agent and workers spawned with its authority.
     /// Disabled by default. No additional commands or filesystem reads are issued.
     pub fn set_feedback_enabled(&mut self, enabled: bool) {
         if enabled != self.feedback.is_some() {
