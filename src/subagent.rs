@@ -547,6 +547,26 @@ impl SubagentHandle {
         self.state.lock().status
     }
 
+    /// Read one consistent poll without cloning the worker's session history.
+    pub(crate) fn list_entry(&self) -> serde_json::Value {
+        let state = self.state.lock();
+        let mut entry = serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "status": state.status,
+            "depth": state.depth,
+            "children": state.children.len(),
+            "descendants": state.descendant_count,
+            "result": state.result,
+        });
+        if state.status == SubagentStatus::Stopping {
+            if let Some(error) = state.process_settlement.error() {
+                entry["settlement_error"] = error.into();
+            }
+        }
+        entry
+    }
+
     /// Describe recorded uncertain calls; restoring a worker never replays them.
     #[must_use = "inspect unresolved tool calls before acting on recovered work"]
     pub fn recovery_report(&self) -> Option<SubagentRecoveryReport> {

@@ -106,17 +106,7 @@ async fn execute_list_subagents(
     let subagents = manager
         .list()
         .into_iter()
-        .map(|handle| {
-            serde_json::json!({
-                "id": handle.id(),
-                "name": handle.name(),
-                "status": handle.status(),
-                "depth": handle.depth(),
-                "children": handle.children().len(),
-                "descendants": handle.descendant_count(),
-                "result": handle.result(),
-            })
-        })
+        .map(|handle| handle.list_entry())
         .collect::<Vec<_>>();
     ToolResult::ok(
         "list_subagents",
@@ -338,7 +328,7 @@ pub fn register_spawn_agent_tool(registry: &ToolRegistry, manager: Arc<Mutex<Sub
     registry.register(
         ToolDefinition::new_boxed(
             "list_subagents",
-            "List this session's subagents, status and completed results. A null result means work is pending. Cost estimates exclude descendants and report zero when prices are unknown.",
+            "List subagent status and completed results. A stopping worker with settlement_error is waiting for process cleanup. Cost estimates exclude descendants and report zero when prices are unknown.",
             r#"{"type":"object","properties":{}}"#,
             Box::new(move |ctx, args| {
                 let manager = Arc::clone(&list_manager);
@@ -350,7 +340,7 @@ pub fn register_spawn_agent_tool(registry: &ToolRegistry, manager: Arc<Mutex<Sub
     registry.register(
         ToolDefinition::new_boxed(
             "cancel_subagent",
-            "Cancel a subagent by id.",
+            "Request cancellation of a subagent and its descendants. For workers with settlement_error this also requests a cleanup retry. Check list_subagents for completion.",
             r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
             Box::new(move |ctx, args| {
                 let manager = Arc::clone(&manager);

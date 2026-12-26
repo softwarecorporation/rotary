@@ -1166,7 +1166,7 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
                 control.set_inspector(move |_| {
                     c.fetch_add(1, Ordering::SeqCst);
                     match m.load(Ordering::SeqCst) {
-                        0 => Err("fixture ps failed: unknown process state".into()),
+                        0 => Err(format!("fixture ps failed: sk-{}", "a".repeat(32))),
                         1 => Ok(false),
                         _ => Ok(true),
                     }
@@ -1242,6 +1242,22 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
     .expect("explicit uncertainty recorded");
     assert!(worker.result().is_none());
     assert_eq!(events.load(Ordering::SeqCst), 0);
+    let registry = ToolRegistry::new();
+    crate::tools::register_spawn_agent_tool(&registry, Arc::new(Mutex::new(manager)));
+    let ctx = Arc::new(ToolContext::new(&root));
+    let list = async || {
+        let result = registry.execute("list_subagents", &ctx, "{}").await.unwrap();
+        serde_json::from_str::<serde_json::Value>(&result.content).unwrap()
+    };
+    let pending = list().await;
+    assert_eq!(pending[0]["status"], "stopping");
+    assert!(pending[0]["result"].is_null());
+    let error = pending[0]["settlement_error"].as_str().unwrap();
+    if use_bash {
+        assert_eq!(error, "fixture ps failed: [REDACTED:api-key]");
+    } else {
+        assert!(error.contains("inspection deadline reached"), "{error}");
+    }
     let control = observed.lock().clone().unwrap();
     assert_eq!(control.signal_count(), 1);
     let count = inspections.load(Ordering::SeqCst);
@@ -1271,6 +1287,9 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
     assert_eq!(events.load(Ordering::SeqCst), 1);
     assert_eq!(control.signal_count(), 1);
     assert!(worker.snapshot().settlement_error.is_none());
+    let finished = list().await;
+    assert_eq!(finished[0]["result"]["error"], "cancelled");
+    assert!(finished[0].get("settlement_error").is_none());
 }
 
 #[cfg(unix)]
