@@ -90,7 +90,7 @@ impl PricingRegistry {
         }
     }
 
-    /// Estimate the cost of a single model call including cache tokens.
+    /// Estimate the cost of a call with separate input, cached read and write counts.
     pub fn estimate_cost_detailed(&self, model: &str, usage: &TokenUsage) -> f64 {
         match self.pricing.get(model) {
             Some(p) => {
@@ -120,6 +120,17 @@ pub struct TokenUsage {
     pub cache_write_tokens: usize,
 }
 
+impl TokenUsage {
+    /// Anthropic reports uncached input, whereas OpenAI reports all prompt tokens.
+    pub(crate) fn add_cache_to_input(mut self) -> Self {
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens);
+        self
+    }
+}
+
 /// A single recorded cost entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostEntry {
@@ -147,7 +158,32 @@ impl SessionCost {
 
     /// Record a model call, updating aggregate totals.
     pub fn record(&mut self, model: &str, usage: TokenUsage, registry: &PricingRegistry) {
-        let cost = registry.estimate_cost_detailed(model, &usage);
+        self.record_usage(model, usage, registry, false);
+    }
+
+    pub(crate) fn record_usage(
+        &mut self,
+        model: &str,
+        usage: TokenUsage,
+        registry: &PricingRegistry,
+        input_includes_cache: bool,
+    ) {
+        // Keep provider counts intact. Only move tokens out of the ordinary
+        // input rate when a separate rate will actually charge for them.
+        let mut billable = usage;
+        if let Some(price) = registry.get(model).filter(|_| input_includes_cache) {
+            if price.cache_read_per_1m.is_some() {
+                billable.input_tokens = billable
+                    .input_tokens
+                    .saturating_sub(usage.cache_read_tokens);
+            }
+            if price.cache_write_per_1m.is_some() {
+                billable.input_tokens = billable
+                    .input_tokens
+                    .saturating_sub(usage.cache_write_tokens);
+            }
+        }
+        let cost = registry.estimate_cost_detailed(model, &billable);
         let entry = CostEntry {
             model: model.to_string(),
             usage,

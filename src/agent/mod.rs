@@ -1391,11 +1391,23 @@ impl Agent {
     }
 
     fn record_usage(&mut self, usage: TokenUsage, estimated: bool) {
+        let input_includes_cache = self
+            .provider
+            .as_ref()
+            .is_some_and(|p| p.id() != "anthropic");
         if !estimated {
-            self.cache_stats.record_tokens(usage);
+            self.cache_stats.record_tokens(if input_includes_cache {
+                usage
+            } else {
+                usage.add_cache_to_input()
+            });
         }
-        self.session_cost
-            .record(&self.model, usage, &self.pricing_registry);
+        self.session_cost.record_usage(
+            &self.model,
+            usage,
+            &self.pricing_registry,
+            input_includes_cache,
+        );
         self.emit(Event::Usage {
             model: self.model.clone(),
             usage,
@@ -3774,6 +3786,7 @@ mod tests {
         type Attempt = Vec<Result<StreamEvent, ProviderError>>;
 
         struct ScriptedProvider {
+            id: &'static str,
             attempts: parking_lot::Mutex<VecDeque<Attempt>>,
             trace: Arc<parking_lot::Mutex<Vec<&'static str>>>,
         }
@@ -3781,7 +3794,7 @@ mod tests {
         #[async_trait::async_trait]
         impl Provider for ScriptedProvider {
             fn id(&self) -> &str {
-                "stream-usage-test"
+                self.id
             }
 
             fn name(&self) -> &str {
@@ -3802,12 +3815,16 @@ mod tests {
             }
         }
 
-        fn agent(attempts: Vec<Attempt>) -> (Agent, Arc<parking_lot::Mutex<Vec<&'static str>>>) {
+        fn agent(
+            id: &'static str,
+            attempts: Vec<Attempt>,
+        ) -> (Agent, Arc<parking_lot::Mutex<Vec<&'static str>>>) {
             let trace = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let mut agent = Agent::new();
             agent.set_model("gpt-4o");
             agent.async_tools.enabled = false;
             agent.set_provider(Arc::new(ScriptedProvider {
+                id,
                 attempts: parking_lot::Mutex::new(attempts.into()),
                 trace: Arc::clone(&trace),
             }));
@@ -3842,6 +3859,36 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn cache_prices_and_hit_rates_follow_the_provider_input_count() {
+            let base = crate::cost::ModelPricing::new(10.0, 20.0);
+            let priced = base.with_cache_read(2.0).with_cache_write(15.0);
+            for (id, price, micros, input) in [
+                ("openai", priced, 1360.0, 100.0),
+                ("openai", base.with_cache_read(2.0), 1160.0, 100.0),
+                ("openai", base, 1400.0, 100.0),
+                ("anthropic", priced, 2060.0, 170.0),
+            ] {
+                let (mut agent, _) = agent(
+                    id,
+                    vec![vec![
+                        Ok(StreamEvent::Delta("done".into())),
+                        usage(100),
+                        Ok(StreamEvent::Done),
+                    ]],
+                );
+                agent.pricing_registry.register(&agent.model, price);
+                agent.prompt("hello").await.unwrap();
+                assert_eq!(agent.session_cost().entries()[0].usage.input_tokens, 100);
+                assert!(
+                    (agent.total_cost() * 1e6 - micros).abs() < 1e-9,
+                    "{id}: {}",
+                    agent.total_cost()
+                );
+                assert!((agent.cache_stats().cache_hit_rate - 30.0 / input).abs() < 1e-9);
+            }
+        }
+
+        #[tokio::test]
         async fn errors_record_actual_usage_once_without_completing_message() {
             for retry in [false, true] {
                 let attempts = if retry {
@@ -3853,7 +3900,7 @@ mod tests {
                         Err(ProviderError::Api("incomplete response".into())),
                     ]]
                 };
-                let (mut agent, trace) = agent(attempts);
+                let (mut agent, trace) = agent("stream-usage-test", attempts);
                 assert!(matches!(
                     agent.prompt("hello").await,
                     Err(AgentError::Provider(_))
@@ -3881,7 +3928,7 @@ mod tests {
                     completion.push(usage(200));
                 }
                 completion.push(Ok(StreamEvent::Done));
-                let (mut agent, trace) = agent(vec![failed(100), completion]);
+                let (mut agent, trace) = agent("stream-usage-test", vec![failed(100), completion]);
                 agent.prompt("hello").await.unwrap();
                 assert_eq!(
                     *trace.lock(),
@@ -3914,7 +3961,7 @@ mod tests {
 
         #[tokio::test]
         async fn failed_usage_exhausting_budget_prevents_retry() {
-            let (mut agent, trace) = agent(vec![failed(1_000_000)]);
+            let (mut agent, trace) = agent("stream-usage-test", vec![failed(1_000_000)]);
             agent.set_budget(AgentBudget {
                 max_cost: Some(0.01),
                 ..Default::default()
