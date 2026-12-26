@@ -107,9 +107,11 @@ pub(crate) fn preview_with_reference(
         preview.push_str("\n…[truncated");
         match reference {
             Some(reference) => {
-                preview
-                    .push_str(", retrieve full output with retrieve_context_artifact reference ");
-                preview.push_str(reference);
+                // A partial final line must be included again on retrieval.
+                let start = body[..take].bytes().filter(|&b| b == b'\n').count() + 1;
+                preview.push_str(&format!(
+                    ", continue with retrieve_context_artifact reference {reference}, start_line {start}"
+                ));
             }
             None => preview.push_str(", spill failed"),
         }
@@ -118,7 +120,7 @@ pub(crate) fn preview_with_reference(
     preview
 }
 
-fn char_boundary_at(body: &str, max_bytes: usize) -> usize {
+pub(crate) fn char_boundary_at(body: &str, max_bytes: usize) -> usize {
     if max_bytes >= body.len() {
         return body.len();
     }
@@ -171,6 +173,15 @@ mod tests {
         let cut = spilled.preview.split('\n').next().unwrap();
         assert_eq!(cut, "aaaa");
         assert!(cut.is_char_boundary(cut.len()));
+    }
+
+    #[test]
+    fn continuation_starts_at_the_first_incomplete_line() {
+        let body = "one\r\n文ab\nlast";
+        for (bytes, line) in [(4, 1), (5, 2), (6, 2), (10, 2), (11, 3)] {
+            let preview = preview_with_reference(body, bytes, Some("ctxa-test"));
+            assert!(preview.contains(&format!("start_line {line}")), "{preview}");
+        }
     }
 
     #[test]

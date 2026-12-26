@@ -40,11 +40,15 @@ userspace → nested FS (seatbelt/bwrap) → `.git` remounted read-only.
 
 Oversized tool bodies and compacted history are stored under
 `.rx4/artifacts/<session-id>/`. The session JSONL stores their opaque metadata;
-payloads stay outside it so session persistence remains bounded. The model sees
-a preview plus a reference and can call `retrieve_context_artifact` with that
-reference. It accepts inclusive `start_line` / `end_line`, an optional literal
-`query`, and bounded `max_bytes` (default 8 KiB, maximum 16 KiB). It resolves
-only recorded artifacts for the active session, never arbitrary paths.
+payloads stay outside it so session persistence remains bounded. A tool preview
+includes a reference and the first `start_line` to request. If the preview
+ends mid-line, retrieval repeats that line from the beginning.
+
+`retrieve_context_artifact` accepts the reference, inclusive `start_line` and
+`end_line`, an optional literal `query`, and `max_bytes` (default 8 KiB, maximum
+16 KiB). The byte limit includes the header, line numbers and any truncation
+notice. The agent returns that page directly. It resolves only recorded
+artifacts for the active session, never arbitrary paths.
 
 The legacy `.rx4/spill/` and aggregate `.rx4/raven.jsonl` files remain fallback
 and host-recovery surfaces. If both artifact and legacy spill storage fail, the

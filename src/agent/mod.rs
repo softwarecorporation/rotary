@@ -2830,7 +2830,7 @@ impl Agent {
                 match outcome {
                     Some(Ok((call, result))) => {
                         let mut result = result;
-                        self.spill_tool_result(ctx, &mut result);
+                        self.spill_tool_result(ctx, &call.name, &mut result);
                         if result.requires_approval() {
                             self.emit(Event::ApprovalRequired(
                                 crate::permissions::ApprovalRequest::from_call(
@@ -2876,7 +2876,7 @@ impl Agent {
 
         // Hosts persist ToolExecutionEnd. Only emit it once the slot is final.
         for (slot, mut result) in background.reclaim_open() {
-            self.spill_tool_result(ctx, &mut result);
+            self.spill_tool_result(ctx, &calls[slot].name, &mut result);
             self.emit(Event::ToolExecutionEnd(result.clone()));
             results[slot] = Some(result);
         }
@@ -2934,7 +2934,7 @@ impl Agent {
         ctx: &ToolContext,
         (call, mut result, stage): BackgroundResult,
     ) {
-        self.spill_tool_result(ctx, &mut result);
+        self.spill_tool_result(ctx, &call.name, &mut result);
         let tool = normalize_tool_name(&call.name).to_string();
         let status = if result.is_error { "error" } else { "done" };
         let content = format!(
@@ -3010,11 +3010,19 @@ impl Agent {
                 .execute_tool_pipeline(&call, ctx, destination.as_deref())
                 .await;
         }
-        self.spill_tool_result(ctx, &mut result);
+        self.spill_tool_result(ctx, &call.name, &mut result);
         (call, result)
     }
 
-    fn spill_tool_result(&self, ctx: &ToolContext, result: &mut ToolResult) {
+    fn spill_tool_result(&self, ctx: &ToolContext, tool: &str, result: &mut ToolResult) {
+        // Retrieval already enforces the caller's byte limit. Spilling it again
+        // would turn a requested page into a new artifact of numbered lines.
+        if tool == "retrieve_context_artifact"
+            && !result.is_error
+            && result.content.len() <= crate::context_artifact::MAX_RETRIEVAL_BYTES
+        {
+            return;
+        }
         if result.content.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES {
             match self
                 .context_artifact_store()
@@ -4624,12 +4632,31 @@ mod tests {
             .await;
         assert!(!retrieved.is_error, "{}", retrieved.content);
         assert!(retrieved.content.contains("1: needle"));
-        assert!(agent
-            .session
-            .read()
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.kind == crate::session::ContextArtifactKind::Spill));
+
+        // The preview cuts the 1,171st seven-byte line after two bytes.
+        let results = agent
+            .execute_tools_sync(
+                &[ToolCall {
+                    id: "continue-call".into(),
+                    name: "retrieve_context_artifact".into(),
+                    arguments: serde_json::json!({
+                        "reference": reference,
+                        "start_line": 1171,
+                        "max_bytes": 16384,
+                    })
+                    .to_string(),
+                }],
+                &ctx,
+                None,
+            )
+            .await;
+        assert!(results[0].content.contains("1171: needle"));
+        assert!(results[0].content.contains("2000: needle"));
+        assert!(results[0].spill.is_none());
+        assert!(spilled.content.contains("start_line 1171"));
+        let session = agent.session.read();
+        assert_eq!(session.artifacts.len(), 1);
+        assert_eq!(session.artifacts[0].kind, crate::session::ContextArtifactKind::Spill);
     }
 
     #[tokio::test]
