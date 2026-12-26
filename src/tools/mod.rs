@@ -273,7 +273,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "exec",
-            "Unified process control. Actions: spawn, stdin, wait, kill. stdout/stderr are drained. wait closes stdin and times out after `timeout` seconds (default 120, max 600).",
+            "Spawn a program, write to stdin, wait for output, or kill it by process_id. wait closes stdin and kills the process group when `timeout` expires (seconds, default 120, max 600). Allow time for the command to finish. Do not poll with short waits.",
             r#"{"type":"object","properties":{"action":{"type":"string","enum":["spawn","stdin","wait","kill"]},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"process_id":{"type":"string"},"data":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600}},"required":["action"]}"#,
             exec::exec_tool,
             ToolEffect::Process,
