@@ -182,7 +182,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "bash",
-            "Execute a shell command and return stdout/stderr. Optional timeout in seconds. SECURITY WARNING: Allows arbitrary command execution; do not use with unsanitized external input.",
+            "Execute a shell command and return stdout/stderr. Optional timeout in seconds. For repository searches, use the built-in grep and find tools unless you know rg is installed. SECURITY WARNING: Allows arbitrary command execution; do not use with unsanitized external input.",
             r#"{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}"#,
             fs::exec_bash,
             ToolEffect::Process,
