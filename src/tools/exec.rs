@@ -381,17 +381,25 @@ pub(crate) type BashInspectionHandler = (Arc<[Duration]>, Arc<dyn Fn(String) + S
 #[cfg(test)]
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
 
+#[cfg(feature = "builtin-tools")]
+struct BashFailure {
+    pid: u32,
+    error: String,
+    retry: Option<Arc<tokio::sync::Notify>>,
+}
+
 /// Process cleanup observation shared by an Agent and its worker handle.
 /// An error means settlement is unknown. Explicit retries never repeat a signal attempt.
 #[derive(Default)]
 pub struct ProcessSettlementControl {
     owner_error: Mutex<Option<String>>,
-    retry: tokio::sync::Notify,
+    exec_retry: tokio::sync::Notify,
     on_unknown: Mutex<Option<SettlementUnknownCallback>>,
     pub(crate) bash_inspection_handler: Mutex<Option<BashInspectionHandler>>,
     // A sibling finishing must not clear another command's explicit recovery gate.
     exec_errors: Mutex<HashMap<String, String>>,
-    pub(super) bash_errors: Mutex<HashMap<u32, String>>,
+    #[cfg(feature = "builtin-tools")]
+    bash_errors: Mutex<Vec<BashFailure>>,
     #[cfg(test)]
     inspector: Mutex<Option<SettlementInspector>>,
     #[cfg(test)]
@@ -422,15 +430,29 @@ impl ProcessSettlementControl {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.owner_error
-            .lock()
-            .clone()
-            .or_else(|| self.exec_errors.lock().values().next().cloned())
-            .or_else(|| self.bash_errors.lock().values().next().cloned())
+        if let Some(error) = self.owner_error.lock().clone() {
+            return Some(error);
+        }
+        #[cfg(feature = "builtin-tools")]
+        if let Some(failure) = self.bash_errors.lock().first() {
+            return Some(failure.error.clone());
+        }
+        self.exec_errors.lock().values().next().cloned()
     }
     pub fn retry(&self) {
-        if self.error().is_some() {
-            self.retry.notify_one();
+        // Keep the error visible during reinspection, but consume its wakeup once.
+        #[cfg(feature = "builtin-tools")]
+        if let Some(retry) = self
+            .bash_errors
+            .lock()
+            .iter_mut()
+            .find_map(|f| f.retry.take())
+        {
+            retry.notify_one();
+            return;
+        }
+        if !self.exec_errors.lock().is_empty() {
+            self.exec_retry.notify_one();
         }
     }
     fn prepare_error(&self, error: &str) -> String {
@@ -452,16 +474,31 @@ impl ProcessSettlementControl {
         self.exec_errors.lock().insert(id.to_owned(), error);
     }
     #[cfg(feature = "builtin-tools")]
-    pub(super) fn record_bash_unknown(&self, pid: u32, error: &str) -> String {
+    pub(super) fn record_bash_unknown(
+        &self,
+        pid: u32,
+        error: &str,
+    ) -> (String, tokio::sync::futures::OwnedNotified) {
         let error = self.prepare_error(error);
-        self.bash_errors.lock().insert(pid, error.clone());
-        error
+        let retry = Arc::new(tokio::sync::Notify::new());
+        let mut failures = self.bash_errors.lock();
+        failures.retain(|f| f.pid != pid);
+        failures.push(BashFailure {
+            pid,
+            error: error.clone(),
+            retry: Some(retry.clone()),
+        });
+        (error, retry.notified_owned())
+    }
+    #[cfg(feature = "builtin-tools")]
+    pub(super) fn bash_reaped(&self, pid: u32) {
+        self.bash_errors.lock().retain(|f| f.pid != pid);
     }
     pub(crate) fn on_unknown(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
         *self.on_unknown.lock() = Some(Arc::new(callback));
     }
     pub(crate) fn retry_notice(&self) -> tokio::sync::futures::Notified<'_> {
-        self.retry.notified()
+        self.exec_retry.notified()
     }
     #[cfg(test)]
     pub(crate) fn set_inspector(

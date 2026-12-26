@@ -824,6 +824,46 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn duplicate_retry_cannot_release_a_later_shell() {
+        use std::time::Duration;
+        let ctx = Arc::new(ToolContext::new("."));
+        let control = &ctx.process_settlement;
+        let seen = Mutex::new(std::collections::HashSet::new());
+        control.set_inspector(move |pid| {
+            if seen.lock().insert(pid) {
+                Err("inspection pending".into())
+            } else {
+                Ok(true)
+            }
+        });
+        let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        control.set_bash_inspection_backoff(&[], move |error| tx.send(error).unwrap());
+        let run = || tokio::spawn(fs::exec_bash(ctx.clone(), r#"{"command":"exit 0"}"#.into()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = run();
+            reports.recv().await.unwrap();
+            control.retry();
+            control.retry();
+            assert!(!first.await.unwrap().is_error);
+
+            let mut second = run();
+            reports.recv().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut second)
+                    .await
+                    .is_err(),
+                "second shell recovered without its own retry"
+            );
+            control.retry();
+            assert!(!second.await.unwrap().is_error);
+            assert!(control.error().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_persistent_failures_report_once_and_keep_each_group_until_recovery() {

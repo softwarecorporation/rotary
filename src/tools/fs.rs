@@ -504,10 +504,8 @@ async fn wait_and_drain(
                             }
                             continue;
                         }
-                        let retry = ctx.process_settlement.retry_notice();
-                        tokio::pin!(retry);
-                        retry.as_mut().enable();
-                        let error = ctx.process_settlement.record_bash_unknown(pid, &error);
+                        let (error, retry) =
+                            ctx.process_settlement.record_bash_unknown(pid, &error);
                         if let Some(report) = report.take() {
                             report(error);
                         }
@@ -516,10 +514,9 @@ async fn wait_and_drain(
                 }
             }
             Err(error) => {
-                ctx.process_settlement.record_bash_unknown(
-                    pid,
-                    &format!("process cleanup ownership lost; external reconciliation required: {error}"),
-                );
+                ctx.process_settlement.record_unknown(format!(
+                    "process cleanup ownership lost; external reconciliation required: {error}"
+                ));
                 std::future::pending::<()>().await;
                 return Err("process cleanup ownership lost".into());
             }
@@ -528,15 +525,14 @@ async fn wait_and_drain(
     let exit_code = loop {
         match child.wait().await {
             Ok(status) => {
-                ctx.process_settlement.bash_errors.lock().remove(&pid);
+                ctx.process_settlement.bash_reaped(pid);
                 break status.code().unwrap_or(-1);
             }
             Err(error) => {
-                let retry = ctx.process_settlement.retry_notice();
-                tokio::pin!(retry);
-                retry.as_mut().enable();
-                ctx.process_settlement
-                    .record_bash_unknown(pid, &format!("direct child reaping unconfirmed: {error}"));
+                let (_, retry) = ctx.process_settlement.record_bash_unknown(
+                    pid,
+                    &format!("direct child reaping unconfirmed: {error}"),
+                );
                 retry.await;
             }
         }
