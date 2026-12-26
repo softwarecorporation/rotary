@@ -3191,9 +3191,11 @@ impl Agent {
                     resolved_name,
                     call.arguments
                 );
-                // Tracked reads must observe disk and refresh hashline visibility.
-                let tracked_read = reads.is_some() && resolved_name == "read";
-                if effect == ToolEffect::Read && !tracked_read {
+                // Workers finish independently of parent writes. Tracked reads refresh hashline visibility.
+                let cacheable_read = effect == ToolEffect::Read
+                    && resolved_name != "list_subagents"
+                    && !(reads.is_some() && resolved_name == "read");
+                if cacheable_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);
                         return ToolResult::ok(&call.id, cached.content);
@@ -3228,7 +3230,7 @@ impl Agent {
                 result.content = crate::secrets::Redactor::new().redact(&result.content);
 
                 match effect {
-                    ToolEffect::Read if !tracked_read && !result.is_error => {
+                    ToolEffect::Read if cacheable_read && !result.is_error => {
                         tool_cache.insert(cache_key, result.clone()).await;
                     }
                     // A command can change files before it fails or times out.
@@ -4783,6 +4785,38 @@ mod tests {
 
         agent.execute_single_tool(&read_call, &ctx).await;
         assert_eq!(CACHE_READ_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn repeated_worker_polls_see_background_results_without_a_parent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut family =
+            crate::subagent::SubagentManager::new().with_provider(Arc::new(SummaryProvider));
+        let tools = ToolRegistry::new();
+        crate::tools::register_spawn_agent_tool(
+            &tools,
+            Arc::new(parking_lot::Mutex::new(family.clone())),
+        );
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_tools(tools);
+        agent.set_policy(Policy::full_access());
+        let ctx = Arc::new(agent.tool_context());
+        let poll = ToolCall {
+            id: "poll".into(),
+            name: "list_subagents".into(),
+            arguments: "{}".into(),
+        };
+        assert_eq!(agent.execute_single_tool(&poll, &ctx).await.1.content, "[]");
+        let worker = family
+            .spawn_background(Default::default(), "summarize", dir.path())
+            .unwrap();
+        let answer = worker.wait().await;
+        assert!(answer.error.is_none());
+        let result = agent.execute_single_tool(&poll, &ctx).await.1;
+        let rows: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(rows[0]["result"]["output"], answer.output);
     }
 
     #[tokio::test]
