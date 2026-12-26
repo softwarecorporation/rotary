@@ -205,6 +205,7 @@ fn retrieve(
         max_bytes,
     );
     let mut matched = false;
+    let mut continuation = None;
     for (index, line) in content.lines().take(end_line).enumerate() {
         let line_number = index + 1;
         if line_number < start_line {
@@ -213,10 +214,20 @@ fn retrieve(
         if query.as_ref().is_some_and(|query| !line.contains(query)) {
             continue;
         }
+        // Only offer a next page after at least one complete match fits.
+        if matched {
+            let hint = format!("…[output truncated; start_line {line_number}]");
+            if output.len() + hint.len() <= max_bytes {
+                continuation = Some((output.len(), hint));
+            }
+        }
         matched = true;
         if !append_bounded(&mut output, &format!("{line_number}: {line}\n"), max_bytes) {
             const NOTICE: &str = "\n…[output truncated]";
-            if let Some(keep) = max_bytes.checked_sub(NOTICE.len()) {
+            if let Some((end, hint)) = continuation {
+                output.truncate(end);
+                output.push_str(&hint);
+            } else if let Some(keep) = max_bytes.checked_sub(NOTICE.len()) {
                 output.truncate(char_boundary_at(&output, keep));
                 output.push_str(NOTICE);
             }
@@ -358,8 +369,41 @@ mod tests {
             if limit > 1 {
                 assert!(output.contains("12: 資料🌍"));
                 assert!(output.contains("truncated"), "{output}");
+                let next = 12 + output.matches(": 資料🌍\n").count();
+                assert!(output.contains(&format!("start_line {next}]")), "{output}");
             }
         }
+    }
+
+    #[test]
+    fn filtered_retrieval_resumes_at_the_first_omitted_match_without_looping() {
+        let (_dir, _session, store, ctx) = fixture();
+        let content = format!("skip\nneedle\nskip\nskip\nneedle {}\n", "x".repeat(100));
+        let artifact = store.store(ContextArtifactKind::Spill, &content).unwrap();
+        let page = |start_line, max_bytes| {
+            retrieve(
+                &store,
+                &ctx,
+                RetrieveArgs {
+                    reference: artifact.reference.clone(),
+                    start_line: Some(start_line),
+                    end_line: None,
+                    query: Some("needle".into()),
+                    max_bytes: Some(max_bytes),
+                },
+            )
+            .unwrap()
+        };
+        let first = page(1, 145);
+        assert!(first.contains("2: needle\n"));
+        assert!(first.ends_with("start_line 5]"));
+        let short = page(5, 145);
+        assert!(short.contains("truncated"));
+        assert!(!short.contains("start_line"));
+        let last = page(5, 256);
+        assert!(last.contains("5: needle "));
+        assert!(!last.contains("truncated"));
+        assert_eq!(page(5, last.len()), last);
     }
 
     #[test]

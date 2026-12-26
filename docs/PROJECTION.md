@@ -47,8 +47,11 @@ ends mid-line, retrieval repeats that line from the beginning.
 `retrieve_context_artifact` accepts the reference, inclusive `start_line` and
 `end_line`, an optional literal `query`, and `max_bytes` (default 8 KiB, maximum
 16 KiB). The byte limit includes the header, line numbers and any truncation
-notice. The agent returns that page directly. It resolves only recorded
-artifacts for the active session, never arbitrary paths.
+notice. A truncated page gives the `start_line` of the first omitted match.
+Repeat the request with that line number and the same filter. If a complete
+match and the hint cannot fit together, the page has no continuation hint.
+Increase `max_bytes` if possible. The agent resolves only recorded artifacts
+for the active session, never arbitrary paths.
 
 The legacy `.rx4/spill/` and aggregate `.rx4/raven.jsonl` files remain fallback
 and host-recovery surfaces. If both artifact and legacy spill storage fail, the
