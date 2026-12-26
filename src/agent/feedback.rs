@@ -722,6 +722,22 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shell_preview_shows_a_nonzero_exit_even_without_a_verification_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = agent(root.path());
+        let ctx = Arc::new(runner.tool_context());
+        let command = format!(
+            "printf '%{}s' x; exit 23",
+            crate::tools::spill::DEFAULT_PREVIEW_BYTES
+        );
+        let calls = [call("check", "bash", json!({"command":command}))];
+        let results = runner.execute_tools_sync(&calls, &ctx, None).await;
+        assert!(results[0].spill.is_some());
+        assert!(results[0].content.contains("(exit code: 23)"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn bash_feedback_survives_spill_and_becomes_stale_on_edit_compaction_and_resume() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();

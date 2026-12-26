@@ -635,11 +635,13 @@ async fn run_bash_with_retry(
                 "OS sandbox aborted the process (exit {exit_code}, no output); refuse fail-open"
             ));
         }
-        let mut result = String::new();
+        // Long output is previewed from the front. Keep failures in view.
+        let mut result = if exit_code == 0 {
+            String::new()
+        } else {
+            format!("(exit code: {exit_code})\n")
+        };
         append_output(&mut result, &stdout_buf, &stderr_buf);
-        if exit_code != 0 {
-            result.push_str(&format!("\n(exit code: {exit_code})"));
-        }
         if result.is_empty() {
             result.push_str("(no output)");
         }
