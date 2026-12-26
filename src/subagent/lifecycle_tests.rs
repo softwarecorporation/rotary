@@ -948,8 +948,8 @@ impl Provider for FinishAfterSpawn {
         _: Option<&str>,
     ) -> Result<StreamResult, ProviderError> {
         let event = if messages.iter().any(|m| m.content == "nested child") {
-            self.child_started.add_permits(1);
             if !self.child_tool {
+                self.child_started.add_permits(1);
                 return Ok(Box::new(futures::stream::pending()));
             }
             StreamEvent::ToolCall(ToolCall {
@@ -961,6 +961,10 @@ impl Provider for FinishAfterSpawn {
             .iter()
             .any(|m| m.role == crate::provider::Role::Tool)
         {
+            if self.child_tool {
+                // A queued read may be cancelled before dispatch. Exercise an active one.
+                entered(&self.child_started, 1).await;
+            }
             StreamEvent::Delta("parent finished".into())
         } else {
             StreamEvent::ToolCall(ToolCall {
@@ -1015,15 +1019,14 @@ async fn captured_cancel_handle_remains_effective_during_descendant_drain() {
         Box::new(move |_, _| {
             let (s, r) = (Arc::clone(&s), Arc::clone(&r));
             Box::pin(async move {
-                s.add_permits(1);
+                s.add_permits(2); // parent and test
                 r.acquire().await.unwrap().forget();
                 ToolResult::ok("read", "cleaned")
             })
         }),
     ));
-    let child_started = Arc::new(Semaphore::new(0));
     manager.set_provider(Arc::new(FinishAfterSpawn {
-        child_started,
+        child_started: Arc::clone(&started),
         child_tool: true,
     }));
     let parent = manager

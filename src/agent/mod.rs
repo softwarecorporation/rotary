@@ -398,9 +398,8 @@ struct BackgroundCall {
     rx: tokio::sync::mpsc::Receiver<(ToolCall, ToolResult)>,
 }
 
-/// Calls backgrounded during the current turn. Dropping the queue aborts any
-/// still-running tasks, so error/cancel paths never leak detached work; the
-/// turn loop drains the queue before completing.
+/// The prompt drains these calls on both success and error. Aborting on drop
+/// is only a fallback for callers that abandon the prompt future.
 #[derive(Default)]
 struct BackgroundQueue {
     calls: Vec<BackgroundCall>,
@@ -1909,8 +1908,9 @@ impl Agent {
             .as_ref()
             .filter(|_| parent_id.is_none())
             .and_then(|budget| budget.max_duration_seconds);
+        let mut background = BackgroundQueue::new();
         let (result, expired) = {
-            let turn = self.prompt_inner(text);
+            let turn = self.prompt_inner(text, &mut background);
             tokio::pin!(turn);
             let stop = async {
                 if let Some(seconds) = duration {
@@ -1958,6 +1958,11 @@ impl Agent {
             for h in &children {
                 let _ = manager.cancel(h.id());
             }
+            if !background.is_empty() {
+                // A provider or budget error can leave a shell between exit and reaping.
+                cancellation.cancel();
+                background.drain_all().await;
+            }
             for child in children {
                 child.wait().await;
             }
@@ -1972,7 +1977,11 @@ impl Agent {
         result
     }
 
-    async fn prompt_inner(&mut self, text: &str) -> Result<(), AgentError> {
+    async fn prompt_inner(
+        &mut self,
+        text: &str,
+        background: &mut BackgroundQueue,
+    ) -> Result<(), AgentError> {
         let provider = self.provider.clone().ok_or(AgentError::NoProvider)?;
         let tokens = self.context_tokens();
         let context_window = self.context_window();
@@ -2031,9 +2040,6 @@ impl Agent {
         // Current providers expose a terminal `Done` marker but not a portable
         // finish reason yet. Keep this optional metadata honest until they do.
         let last_finish_reason: Option<String> = None;
-        // Backgrounded tool calls for this turn. Dropped (aborted) on early
-        // error paths; drained before the turn completes.
-        let mut background = BackgroundQueue::new();
         let mut overlays = RequestOverlays::default();
 
         for iteration in 0..self.max_tool_iterations {
@@ -2510,7 +2516,7 @@ impl Agent {
                 }
             }
 
-            let results = self.execute_tools(&tool_calls, &ctx, &mut background).await;
+            let results = self.execute_tools(&tool_calls, &ctx, background).await;
             self.flush_tool_side_events();
             if let Some(updates) = &ctx.todo_updates {
                 for update in std::mem::take(&mut *updates.lock()) {
@@ -2521,7 +2527,7 @@ impl Agent {
             {
                 tool_error_seen |= results.iter().any(|result| result.is_error);
             }
-            self.deliver_tool_results(&results, &mut background);
+            self.deliver_tool_results(&results, background);
             if let Some(scope) = pending_scope.lock().take() {
                 self.set_scope(scope);
             }
@@ -2629,6 +2635,13 @@ impl Agent {
             );
         }
 
+        // An iteration limit or guardrail can end the loop on a tool round.
+        for result in background.drain_all().await {
+            self.deliver_background_result(&ctx, result);
+        }
+        if ctx.cancellation.is_canceled() {
+            return Err(AgentError::Cancelled);
+        }
         self.after_prompt_hooks().await;
         Ok(())
     }
@@ -2660,7 +2673,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
     ) -> Vec<ToolResult> {
-        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled, None)
+        self.execute_tools_inner(calls, ctx, background, false, None)
             .await
     }
 
@@ -2675,7 +2688,7 @@ impl Agent {
         staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let mut background = BackgroundQueue::new();
-        self.execute_tools_inner(calls, ctx, &mut background, false, staged)
+        self.execute_tools_inner(calls, ctx, &mut background, true, staged)
             .await
     }
 
@@ -2684,7 +2697,7 @@ impl Agent {
         calls: &[ToolCall],
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
-        allow_hedge: bool,
+        in_pipeline: bool,
         mut staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let classified: Vec<(String, String, ToolEffect)> = calls
@@ -2696,7 +2709,7 @@ impl Agent {
             })
             .collect();
         let batches = schedule_tool_calls(&classified);
-        let hedging = allow_hedge;
+        let hedging = !in_pipeline && self.async_tools.enabled;
         let sync_window = self.async_tools.sync_window;
         // Only parallel-capable effects (Read/Network) may hedge past the sync
         // window. Write/Process calls get one batch each precisely because
@@ -2711,9 +2724,11 @@ impl Agent {
             .collect();
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
         let mut edits = feedback::Edits::default();
-        let mut cancelled = false;
 
         for batch in batches {
+            if ctx.cancellation.is_canceled() {
+                break;
+            }
             // Every call spawns into its own task so hedging can leave it
             // running past the sync window without blocking its batch-mates.
             struct BatchTask {
@@ -2830,12 +2845,15 @@ impl Agent {
                 let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
+                // Even a read-like Bash call must reap its own process group.
+                let interruptible = (in_pipeline || hedging && hedgeable[idx])
+                    && normalize_tool_name(&call.name) != "bash";
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
                 let handle = tokio::spawn(async move {
                     #[cfg(feature = "script")]
                     let _script_dispatch = script_dispatch;
-                    let result = Agent::run_tool_call(
+                    let run = Agent::run_tool_call(
                         &tools,
                         &policy,
                         authorizer.as_deref(),
@@ -2852,8 +2870,15 @@ impl Agent {
                         checkpoint,
                         discovery.as_deref(),
                         discovery_scope,
-                    )
-                    .await;
+                    );
+                    let result = if interruptible {
+                        ctx.cancellation
+                            .run(run)
+                            .await
+                            .unwrap_or_else(|_| ToolResult::err(&task_call.id, "turn cancelled"))
+                    } else {
+                        run.await
+                    };
                     let _ = tx.send((task_call, result)).await;
                 });
                 tasks.push(BatchTask {
@@ -2867,36 +2892,12 @@ impl Agent {
 
             while let Some(mut task) = tasks.pop() {
                 let outcome = if hedging && hedgeable[task.idx] {
-                    match ctx
-                        .cancellation
-                        .run(tokio::time::timeout(sync_window, task.rx.recv()))
-                        .await
-                    {
-                        // Leave the task running until the callset settles.
-                        Ok(Err(_elapsed)) => None,
-                        // Turn cancelled: stop the whole batch. Anything
-                        // already queued is aborted when the queue drops.
-                        Err(_cancelled) => {
-                            task.handle.abort();
-                            for rest in tasks.drain(..) {
-                                rest.handle.abort();
-                            }
-                            results[task.idx] =
-                                Some(ToolResult::err(&task.call.id, "turn cancelled"));
-                            cancelled = true;
-                            break;
-                        }
-                        Ok(Ok(Some((call, result)))) => Some(Ok((call, result))),
-                        Ok(Ok(None)) => Some(Err("background tool task failed")),
-                    }
+                    tokio::time::timeout(sync_window, task.rx.recv()).await.ok()
                 } else {
-                    match task.rx.recv().await {
-                        Some((call, result)) => Some(Ok((call, result))),
-                        None => Some(Err("background tool task failed")),
-                    }
+                    Some(task.rx.recv().await)
                 };
                 match outcome {
-                    Some(Ok((call, result))) => {
+                    Some(Some((call, result))) => {
                         let mut result = result;
                         self.spill_tool_result(ctx, &call.name, &mut result);
                         if result.requires_approval() {
@@ -2919,8 +2920,8 @@ impl Agent {
                         }
                         results[task.idx] = Some(result);
                     }
-                    Some(Err(reason)) => {
-                        let result = ToolResult::err(&task.call.id, reason);
+                    Some(None) => {
+                        let result = ToolResult::err(&task.call.id, "background tool task failed");
                         self.emit(Event::ToolExecutionEnd(result.clone()));
                         results[task.idx] = Some(result);
                     }
@@ -2934,9 +2935,6 @@ impl Agent {
                         });
                     }
                 }
-            }
-            if cancelled {
-                break;
             }
         }
 
@@ -3219,15 +3217,25 @@ impl Agent {
                 name: permission.to_owned(),
                 arguments: call.arguments.clone(),
             };
-            if let Some(app) = async_approver {
-                decision = app.approve(&ask_call).await;
-            } else if let Some(app) = approver {
-                // Offload blocking Approver so parallel JoinSet workers do not
-                // stall the multi-thread runtime (ChannelApprover uses recv).
-                decision = tokio::task::spawn_blocking(move || app.approve(&ask_call))
-                    .await
-                    .unwrap_or(Decision::Deny);
-            }
+            let approval = async {
+                if let Some(app) = async_approver {
+                    app.approve(&ask_call).await
+                } else if let Some(app) = approver {
+                    tokio::task::spawn_blocking(move || app.approve(&ask_call))
+                        .await
+                        .unwrap_or(Decision::Deny)
+                } else {
+                    Decision::Ask
+                }
+            };
+            decision = ctx
+                .cancellation
+                .run(approval)
+                .await
+                .unwrap_or(Decision::Deny);
+        }
+        if ctx.cancellation.is_canceled() {
+            return ToolResult::err(&call.id, "turn cancelled");
         }
 
         if let Some(discovery) = discovery.filter(|_| decision != Decision::Allow) {
@@ -4242,6 +4250,108 @@ mod tests {
         let events = events.lock();
         assert!(events.contains(&"backgrounded".to_string()));
         assert!(events.contains(&"arrived:false".to_string()));
+    }
+
+    #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
+    fn shell_turn() -> Agent {
+        let mut agent = Agent::new();
+        agent.set_policy(Policy::full_access());
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        agent.set_provider(Arc::new(ReplayProvider::new(vec![CassetteTurn {
+            messages: vec![Message::user("show current directory")],
+            response: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "shell".into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"pwd"}"#.into(),
+            }],
+        }])));
+        agent
+            .exec
+            .settlement_control()
+            .set_inspector(|_| Err("inspection pending".into()));
+        agent
+    }
+
+    #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn final_tool_round_waits_for_background_shell_cleanup() {
+        // One round hits the iteration limit. A second request exhausts the provider.
+        for rounds in [1, 2] {
+            let mut agent = shell_turn();
+            agent.max_tool_iterations = rounds;
+            agent.async_tools.sync_window = Duration::from_millis(50);
+            let control = agent.exec.settlement_control();
+            let (tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+            let report = tx.clone();
+            control.set_bash_inspection_backoff(&[], move |_| report.send(()).unwrap());
+            agent.subscribe(move |event| {
+                if matches!(event, Event::ToolBackgrounded(_)) {
+                    tx.send(()).unwrap();
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let turn = agent.prompt("show current directory");
+                tokio::pin!(turn);
+                for _ in 0..2 {
+                    tokio::select! {
+                        biased;
+                        result = &mut turn => panic!("prompt ended before shell recovery: {result:?}"),
+                        signal = signals.recv() => signal.unwrap(),
+                    }
+                }
+                control.set_inspector(|_| Ok(true));
+                control.retry();
+                turn.await
+            })
+            .await
+            .unwrap();
+            assert!(control.error().is_none());
+            if rounds == 1 {
+                result.unwrap();
+                assert!(agent
+                    .request_messages()
+                    .last()
+                    .unwrap()
+                    .content
+                    .contains("<background_result"));
+            } else {
+                assert!(
+                    matches!(result, Err(AgentError::Provider(reason)) if reason.contains("exhausted"))
+                );
+            }
+        }
+    }
+
+    #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn cancelling_during_the_sync_window_keeps_shell_cleanup_owned() {
+        let mut agent = shell_turn();
+        agent.async_tools.sync_window = Duration::from_secs(3);
+        let cancel = agent.cancellation_handle();
+        let control = agent.exec.settlement_control();
+        let (tx, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        control.set_bash_inspection_backoff(&[], move |_| {
+            cancel.cancel();
+            tx.send(()).unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let turn = agent.prompt("show current directory");
+            tokio::pin!(turn);
+            tokio::select! {
+                biased;
+                result = &mut turn => panic!("cancelled before shell recovery: {result:?}"),
+                signal = pending.recv() => signal.unwrap(),
+            }
+            control.set_inspector(|_| Ok(true));
+            control.retry();
+            assert!(matches!(turn.await, Err(AgentError::Cancelled)));
+            assert!(control.error().is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "providers")]
