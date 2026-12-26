@@ -201,6 +201,41 @@ fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
 }
 
 #[cfg(feature = "builtin-tools")]
+fn go_tests_skipped(output: &str) -> bool {
+    if output.len() > MAX_BYTES || !output.contains("no test") {
+        return false;
+    }
+    let mut empty_package = false;
+    let mut ran_package = false;
+    let mut warning = false;
+    for line in output.lines() {
+        // `go test -json` wraps each line in an output event.
+        let event = line
+            .starts_with('{')
+            .then(|| serde_json::from_str::<serde_json::Value>(line).ok())
+            .flatten();
+        let line = event
+            .as_ref()
+            .and_then(|e| e["Output"].as_str())
+            .unwrap_or(line)
+            .trim_end();
+        if line.starts_with("ok  \t") && !line.ends_with(" [no tests to run]") {
+            ran_package = true;
+        } else if line.ends_with(" [no tests to run]") || line.ends_with("\t[no test files]") {
+            empty_package = true;
+        } else if line == "testing: warning: no tests to run" {
+            warning = true;
+        }
+    }
+    // Without a package argument Go prints the warning followed by a plain `ok`.
+    if empty_package {
+        !ran_package
+    } else {
+        warning
+    }
+}
+
+#[cfg(feature = "builtin-tools")]
 fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
@@ -273,6 +308,9 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
                 Kind::Build
             })
         }
+        ("go", Some("test"), _) if matches!(package, Some((0, out)) if go_tests_skipped(out)) => {
+            None
+        }
         ("cargo" | "go" | "bun", Some("test"), _)
         | ("pytest" | "jest" | "vitest", _, _)
         | ("python" | "python3", Some("-m"), Some("pytest")) => Some(Kind::Test),
@@ -302,7 +340,7 @@ pub(crate) struct Summary {
 impl Summary {
     #[cfg(feature = "builtin-tools")]
     fn parse(kind: Kind, exit_code: i32, output: &str) -> Self {
-        let partial = output.len() > MAX_BYTES;
+        let mut reported_tests = false;
         let mut counts = Counts::default();
         let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
         for line in String::from_utf8_lossy(tail).lines().map(str::trim) {
@@ -338,14 +376,20 @@ impl Summary {
                     || matches!(first, Some("Tests:" | "Tests"))
                     || pytest)
             {
-                let mut last = 0;
+                let mut last = None;
                 for word in line.split_whitespace() {
-                    match word.trim_end_matches([';', ',']) {
-                        "passed" => counts.passed = counts.passed.saturating_add(last),
-                        "failed" => counts.failed = counts.failed.saturating_add(last),
+                    match (last, word.trim_end_matches([';', ','])) {
+                        (Some(n), "passed") => {
+                            counts.passed = counts.passed.saturating_add(n);
+                            reported_tests = true;
+                        }
+                        (Some(n), "failed") => {
+                            counts.failed = counts.failed.saturating_add(n);
+                            reported_tests = true;
+                        }
                         _ => (),
                     }
-                    last = word.parse::<u32>().unwrap_or_default() as i64;
+                    last = word.parse::<u32>().ok().map(i64::from);
                 }
             }
         }
@@ -353,7 +397,7 @@ impl Summary {
             kind,
             exit_code,
             success: exit_code == 0,
-            partial,
+            partial: output.len() > MAX_BYTES || (matches!(kind, Kind::Test) && !reported_tests),
             counts,
             delta: None,
         }
@@ -688,6 +732,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_go_test_runs_are_not_fresh_verification() {
+        let empty = "?   \texample.org/lib\t[no test files]";
+        let filtered = "ok  \texample.org/app\t(cached) [no tests to run]";
+        let passed = "ok  \texample.org/cli\t0.071s";
+        let warning = "testing: warning: no tests to run\nPASS";
+        let output = |line: &str| json!({"Action":"output", "Output":format!("{line}\n")});
+        for (command, text) in [
+            ("go test ./lib", empty.to_owned()),
+            ("go test -run Missing ./...", format!("{filtered}\n{empty}")),
+            ("go test -run Missing", format!("{warning}\n{passed}")),
+            ("go test -json ./lib", output(empty).to_string()),
+        ] {
+            assert!(classify(command, 0, &text).is_none(), "{command}");
+            assert!(matches!(classify(command, 1, &text), Some(Kind::Test)));
+        }
+        for text in [
+            format!("{empty}\n{passed}"),
+            format!("{warning}\n{filtered}\n{passed}"),
+            format!("{}\n{}", output(passed), output(empty)),
+        ] {
+            assert!(matches!(
+                classify("go test ./...", 0, &text),
+                Some(Kind::Test)
+            ));
+        }
+    }
+
+    #[test]
+    fn unreported_test_counts_are_partial_not_measured_zeros() {
+        for output in [
+            "ok  \texample.org/app\t0.071s",
+            "1 warning",
+            "Tests: pending",
+        ] {
+            let summary = Summary::parse(Kind::Test, 0, output);
+            assert!(summary.success && summary.partial, "{output}");
+        }
+        assert!(!Summary::parse(Kind::Test, 0, "test result: ok. 0 passed; 0 failed;").partial);
+        assert!(!Summary::parse(Kind::Build, 0, "").partial);
+    }
+
+    #[test]
     fn test_counts_exclude_suites_snapshots_and_log_lines() {
         for (output, expected) in [
             ("Test Suites: 1 failed, 2 passed, 3 total\nTests: 2 failed, 10 passed, 12 total\nSnapshots: 3 passed, 3 total", (10, 2)),
@@ -866,6 +952,8 @@ mod tests {
             .await;
         assert!(overlay(&runner).contains("\"stale\""));
         resumed.clear_messages();
-        assert!(resumed.request_messages_with_todo_state(&mut Default::default()).is_empty());
+        assert!(resumed
+            .request_messages_with_todo_state(&mut Default::default())
+            .is_empty());
     }
 }
