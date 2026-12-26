@@ -364,7 +364,7 @@ impl ExecRegistry {
     }
 }
 
-type SettlementUnknownCallback = Arc<dyn Fn() + Send + Sync>;
+type SettlementUnknownCallback = Arc<dyn Fn(&str) + Send + Sync>;
 type BashInspectionHandler = Arc<dyn Fn(String) + Send + Sync>;
 #[cfg(test)]
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
@@ -412,11 +412,12 @@ impl ProcessSettlementControl {
     fn prepare_error(&self, error: &str) -> String {
         // Publish uncertainty only after the worker is Stopping. A concurrent
         // snapshot may see Stopping without details, never Running with unknown cleanup.
+        let error = crate::secrets::Redactor::new().redact(error);
         let callback = self.on_unknown.lock().clone();
         if let Some(callback) = callback {
-            callback();
+            callback(&error);
         }
-        crate::secrets::Redactor::new().redact(error)
+        error
     }
     pub(crate) fn record_unknown(&self, error: String) {
         let error = self.prepare_error(&error);
@@ -432,7 +433,7 @@ impl ProcessSettlementControl {
         self.bash_errors.lock().insert(pid, error.clone());
         error
     }
-    pub(crate) fn on_unknown(&self, callback: impl Fn() + Send + Sync + 'static) {
+    pub(crate) fn on_unknown(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
         *self.on_unknown.lock() = Some(Arc::new(callback));
     }
     pub(crate) fn retry_notice(&self) -> tokio::sync::futures::Notified<'_> {

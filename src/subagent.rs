@@ -398,6 +398,11 @@ fn terminal(status: SubagentStatus) -> bool {
     )
 }
 
+enum WorkerStop {
+    Cancelled,
+    ProcessError(String),
+}
+
 /// Internal shared state for a single subagent.
 struct SubagentState {
     status: SubagentStatus,
@@ -413,7 +418,7 @@ struct SubagentState {
     request: String,
     session: Arc<RwLock<Session>>,
     cancellation: Option<CancellationHandle>,
-    cancel_requested: bool,
+    stop_reason: Option<WorkerStop>,
     process_settlement: Arc<crate::tools::exec::ProcessSettlementControl>,
     steering: Vec<SteerReceipt>,
 }
@@ -516,7 +521,7 @@ impl SubagentHandle {
         let mut state = self.state.lock();
         if !terminal(state.status) {
             state.status = SubagentStatus::Stopping;
-            state.cancel_requested = true;
+            state.stop_reason.get_or_insert(WorkerStop::Cancelled);
             if state.process_settlement.error().is_some() {
                 state.process_settlement.retry();
             }
@@ -1083,7 +1088,7 @@ impl SubagentManager {
                 request: snapshot.request,
                 session: Arc::new(RwLock::new(snapshot.session)),
                 cancellation: None,
-                cancel_requested: false,
+                stop_reason: None,
                 process_settlement,
                 steering: snapshot.steering,
             })),
@@ -1259,7 +1264,7 @@ impl SubagentManager {
             request,
             session,
             cancellation: None,
-            cancel_requested: false,
+            stop_reason: None,
             process_settlement: Arc::new(crate::tools::exec::ProcessSettlementControl::default()),
             steering: Vec::new(),
         }));
@@ -1712,9 +1717,13 @@ async fn execute_background_task(
     let process_settlement = agent.exec.settlement_control();
     let weak_state = Arc::downgrade(&handle.state);
     let stop = cancellation.clone();
-    process_settlement.on_unknown(move || {
+    process_settlement.on_unknown(move |error| {
         if let Some(state) = weak_state.upgrade() {
             let mut state = state.lock();
+            // A later successful cleanup clears the live error, not the reason the turn stopped.
+            if state.status == SubagentStatus::Running {
+                state.stop_reason = Some(WorkerStop::ProcessError(error.to_owned()));
+            }
             if !terminal(state.status) {
                 state.status = SubagentStatus::Stopping;
                 stop.cancel();
@@ -1744,15 +1753,9 @@ async fn execute_background_task(
         }
     };
     // Freeze this parent against new descendants before draining existing children.
-    let stopping = handle.state.lock().cancel_requested;
     let children = {
         let tree = manager.subagents.lock();
-        {
-            let mut state = handle.state.lock();
-            if !stopping {
-                state.status = SubagentStatus::Stopping;
-            }
-        }
+        handle.state.lock().status = SubagentStatus::Stopping;
         tree.values()
             .filter(|h| h.id() != handle.id() && is_descendant(&tree, h.id(), handle.id()))
             .cloned()
@@ -1821,13 +1824,17 @@ async fn execute_background_task(
     };
     let status = {
         let mut state = handle.state.lock();
-        let status = if state.cancel_requested {
-            result.error = Some("cancelled".into());
-            SubagentStatus::Cancelled
-        } else if result.error.is_some() {
-            SubagentStatus::Failed
-        } else {
-            SubagentStatus::Completed
+        let status = match state.stop_reason.take() {
+            Some(WorkerStop::Cancelled) => {
+                result.error = Some("cancelled".into());
+                SubagentStatus::Cancelled
+            }
+            Some(WorkerStop::ProcessError(error)) => {
+                result.error = Some(format!("worker stopped during process cleanup: {error}"));
+                SubagentStatus::Failed
+            }
+            None if result.error.is_some() => SubagentStatus::Failed,
+            None => SubagentStatus::Completed,
         };
         state.result = Some(result);
         state.status = status;
@@ -2756,7 +2763,7 @@ mod tests {
             request: String::new(),
             session: Arc::new(RwLock::new(Session::new("state", "state"))),
             cancellation: None,
-            cancel_requested: false,
+            stop_reason: None,
             process_settlement: Arc::new(crate::tools::exec::ProcessSettlementControl::default()),
             steering: Vec::new(),
         }));

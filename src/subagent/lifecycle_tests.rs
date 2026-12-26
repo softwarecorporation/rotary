@@ -1054,6 +1054,47 @@ async fn explicit_calling_family_is_shared_by_spawn_list_and_cancel_tools() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn worker_reports_why_it_stopped_even_after_exec_cleanup_recovers() {
+    let (mut manager, ..) = gated_manager();
+    let tools = manager.tools.as_ref().unwrap();
+    tools.register(ToolDefinition::new_boxed(
+        "read",
+        "failed process inspection",
+        "{}",
+        Box::new(|ctx, _| {
+            Box::pin(async move {
+                let first = std::sync::atomic::AtomicBool::new(true);
+                ctx.process_settlement.set_inspector(move |_| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        Err(format!("inspection failed sk-{}", "a".repeat(32)))
+                    } else {
+                        Ok(true)
+                    }
+                });
+                let registry = ctx.exec.as_ref().unwrap();
+                let process = registry
+                    .spawn("/bin/sh", &["-c".into(), "exit 0".into()])
+                    .unwrap();
+                let args = serde_json::json!({"action":"wait", "process_id":process.process_id});
+                crate::tools::exec::exec_tool(ctx, args.to_string()).await
+            })
+        }),
+    ));
+    let worker = manager
+        .spawn_background(SubagentConfig::default(), "check process", Path::new("."))
+        .unwrap();
+    let result = settled(&worker).await;
+    assert_eq!(worker.status(), SubagentStatus::Failed, "{result:?}");
+    let error = result.error.unwrap();
+    assert!(
+        error.contains("inspection failed [REDACTED:api-key]"),
+        "{error}"
+    );
+    assert!(worker.snapshot().settlement_error.is_none());
+}
+
+#[cfg(unix)]
 async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usize, use_bash: bool) {
     let mode = Arc::new(AtomicUsize::new(initial));
     let inspections = Arc::new(AtomicUsize::new(0));
@@ -1182,7 +1223,7 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
     assert_eq!(control.signal_count(), 1);
     mode.store(2, Ordering::SeqCst);
     worker.retry_settlement().unwrap();
-    settled(&worker).await;
+    assert_eq!(settled(&worker).await.error.as_deref(), Some("cancelled"));
     assert_eq!(worker.status(), SubagentStatus::Cancelled);
     assert_eq!(events.load(Ordering::SeqCst), 1);
     assert_eq!(control.signal_count(), 1);
