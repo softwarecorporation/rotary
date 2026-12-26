@@ -41,10 +41,16 @@ impl ModelPricing {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PriceTiers {
+    standard: ModelPricing,
+    long_context: Option<ModelPricing>,
+}
+
 /// Registry of model pricing with built-in entries for common models.
 #[derive(Debug, Clone, Default)]
 pub struct PricingRegistry {
-    pricing: HashMap<String, ModelPricing>,
+    pricing: HashMap<String, PriceTiers>,
 }
 
 impl PricingRegistry {
@@ -53,6 +59,20 @@ impl PricingRegistry {
         let mut registry = Self::default();
         registry.register("gpt-4o", ModelPricing::new(2.50, 10.00));
         registry.register("gpt-4o-mini", ModelPricing::new(0.15, 0.60));
+        // Standard service, default 30-minute writes: https://developers.openai.com/api/docs/pricing/
+        registry.pricing.insert(
+            "gpt-6.3-astra".into(),
+            PriceTiers {
+                standard: ModelPricing::new(8.0, 40.0)
+                    .with_cache_read(0.40)
+                    .with_cache_write(10.0),
+                long_context: Some(
+                    ModelPricing::new(16.0, 60.0)
+                        .with_cache_read(0.80)
+                        .with_cache_write(20.0),
+                ),
+            },
+        );
         registry.register(
             "claude-3.5-sonnet",
             ModelPricing::new(3.00, 15.00)
@@ -67,33 +87,44 @@ impl PricingRegistry {
         registry
     }
 
-    /// Look up pricing for a model.
+    /// Look up the standard rates. Use the estimators for request-specific pricing.
     pub fn get(&self, model: &str) -> Option<ModelPricing> {
-        self.pricing.get(model).copied()
+        self.pricing.get(model).map(|rates| rates.standard)
     }
 
-    /// Register or overwrite pricing for a model.
+    /// Register a flat rate, replacing any built-in tiers for this model.
     pub fn register(&mut self, model: &str, pricing: ModelPricing) {
-        self.pricing.insert(model.to_string(), pricing);
+        self.pricing.insert(
+            model.to_string(),
+            PriceTiers {
+                standard: pricing,
+                long_context: None,
+            },
+        );
     }
 
     /// Estimate the cost of a single model call. Returns 0.0 for unknown
     /// models.
     pub fn estimate_cost(&self, model: &str, input_tokens: usize, output_tokens: usize) -> f64 {
-        match self.pricing.get(model) {
-            Some(p) => {
-                let input = (input_tokens as f64 / 1_000_000.0) * p.input_per_1m;
-                let output = (output_tokens as f64 / 1_000_000.0) * p.output_per_1m;
-                input + output
-            }
-            None => 0.0,
-        }
+        self.estimate_cost_detailed(
+            model,
+            &TokenUsage {
+                input_tokens,
+                output_tokens,
+                ..Default::default()
+            },
+        )
     }
 
     /// Estimate the cost of a call with separate input, cached read and write counts.
     pub fn estimate_cost_detailed(&self, model: &str, usage: &TokenUsage) -> f64 {
         match self.pricing.get(model) {
-            Some(p) => {
+            Some(rates) => {
+                // The full prompt selects the rate for every token, including output.
+                let p = rates
+                    .long_context
+                    .filter(|_| usage.add_cache_to_input().input_tokens > 272_000)
+                    .unwrap_or(rates.standard);
                 let input = (usage.input_tokens as f64 / 1_000_000.0) * p.input_per_1m;
                 let output = (usage.output_tokens as f64 / 1_000_000.0) * p.output_per_1m;
                 let cache_read = p
@@ -292,6 +323,26 @@ mod tests {
         let cost = registry.estimate_cost("gpt-4o", 1_000_000, 500_000);
         let expected = 2.50 + (0.5 * 10.00);
         assert!((cost - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn astra_prices_the_whole_request_by_inclusive_prompt_length() {
+        let mut registry = PricingRegistry::new();
+        let model = "gpt-6.3-astra";
+        for (input_tokens, expected) in [(272_000, 1.12), (272_001, 2.220016)] {
+            let mut session = SessionCost::new();
+            let usage = TokenUsage {
+                input_tokens,
+                output_tokens: 1_000,
+                cache_read_tokens: 150_000,
+                cache_write_tokens: 22_000,
+            };
+            session.record_usage(model, usage, &registry, true);
+            assert!((session.total_cost() - expected).abs() < 1e-9, "{session:?}");
+        }
+        assert!((registry.estimate_cost(model, 272_001, 1_000) - 4.412016).abs() < 1e-9);
+        registry.register(model, ModelPricing::new(1.0, 2.0));
+        assert!((registry.estimate_cost(model, 272_001, 1_000) - 0.274001).abs() < 1e-9);
     }
 
     #[test]
