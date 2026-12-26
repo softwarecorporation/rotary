@@ -138,6 +138,7 @@ pub struct SubagentAuthority {
     pub(crate) pricing_registry: crate::cost::PricingRegistry,
     pub(crate) max_tool_iterations: usize,
     pub(crate) feedback_enabled: bool,
+    pub(crate) bash_inspection_handler: Option<crate::tools::exec::BashInspectionHandler>,
 }
 
 impl std::fmt::Debug for SubagentAuthority {

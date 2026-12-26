@@ -597,6 +597,49 @@ impl Provider for ProcessProvider {
 
 #[cfg(all(unix, feature = "builtin-tools"))]
 #[tokio::test]
+async fn worker_inherits_the_shell_inspection_retry_without_repeating_the_command() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let mut parent = Agent::new();
+    parent.set_workspace_root(&root);
+    parent.set_policy(Policy::full_access());
+    parent.os_sandbox = None;
+    parent
+        .exec
+        .settlement_control()
+        .set_bash_inspection_retry_handler(|_| panic!("transient failure reported"));
+    let tools = ToolRegistry::new();
+    crate::tools::register_builtin_tools(&tools);
+    let mut worker = build_child_agent(
+        Arc::new(ProcessProvider {
+            arguments: r#"{"command":"echo once >> runs"}"#.into(),
+        }),
+        Some(Arc::new(tools)),
+        Some(parent.subagent_authority()),
+        &SubagentConfig::default(),
+        &root,
+    );
+    let first = std::sync::atomic::AtomicBool::new(true);
+    worker.exec.settlement_control().set_inspector(move |_| {
+        if first.swap(false, Ordering::SeqCst) {
+            Err("temporary inspection failure".into())
+        } else {
+            Ok(true)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), worker.prompt("run once"))
+        .await
+        .expect("worker should retry the inspection without intervention")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("runs")).unwrap(),
+        "once\n"
+    );
+    assert!(worker.process_settlement_error().is_none());
+}
+
+#[cfg(all(unix, feature = "builtin-tools"))]
+#[tokio::test]
 async fn shell_process_is_reaped_before_worker_cancellation_settles() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();

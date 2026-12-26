@@ -1077,6 +1077,12 @@ impl Agent {
             pricing_registry: self.pricing_registry.clone(),
             max_tool_iterations: self.max_tool_iterations,
             feedback_enabled: self.feedback.is_some(),
+            bash_inspection_handler: self
+                .exec
+                .settlement_control()
+                .bash_inspection_handler
+                .lock()
+                .clone(),
         }
     }
 
@@ -1106,6 +1112,11 @@ impl Agent {
         self.pricing_registry.clone_from(&authority.pricing_registry);
         self.max_tool_iterations = max_tool_iterations.max(1);
         self.set_feedback_enabled(authority.feedback_enabled);
+        self.exec
+            .settlement_control()
+            .bash_inspection_handler
+            .lock()
+            .clone_from(&authority.bash_inspection_handler);
         self.refresh_system_prompt();
     }
 
