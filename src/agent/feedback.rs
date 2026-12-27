@@ -163,13 +163,19 @@ enum Kind {
 
 #[cfg(feature = "builtin-tools")]
 fn script_started(program: &str, script: &str, output: &str) -> bool {
+    let runs_check = |cmd: &str| {
+        matches!(
+            (script, classify_command(cmd, Some(output), true)),
+            ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build))
+        )
+    };
     let prefix = &output.as_bytes()[..output.len().min(MAX_BYTES)];
     let prefix = String::from_utf8_lossy(prefix);
     let mut lines = prefix.lines().map(str::trim);
     if matches!(program, "yarn" | "bun") {
         return lines
             .find_map(|line| line.strip_prefix("$ "))
-            .is_some_and(|cmd| runs_check(cmd, script));
+            .is_some_and(runs_check);
     }
     // npm and pnpm print the lifecycle name followed by the command they launch.
     while let Some(line) = lines.next() {
@@ -180,7 +186,7 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
                 return lines
                     .next()
                     .and_then(|line| line.strip_prefix("> "))
-                    .is_some_and(|cmd| runs_check(cmd, script));
+                    .is_some_and(runs_check);
             }
         }
     }
@@ -188,16 +194,8 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
-fn runs_check(command: &str, script: &str) -> bool {
-    matches!(
-        (script, classify_command(command, None)),
-        ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build))
-    )
-}
-
-#[cfg(feature = "builtin-tools")]
 fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
-    classify_command(command, Some((exit, output)))
+    classify_command(command, (exit == 0).then_some(output), false)
 }
 
 #[cfg(feature = "builtin-tools")]
@@ -240,7 +238,11 @@ fn pytest_only_skips(output: &str) -> bool {
     // A skip in a progress line is not the final, timed pytest summary.
     let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
     let text = String::from_utf8_lossy(tail);
-    let line = text.trim_end().lines().next_back().unwrap_or_default();
+    // Bash appends stderr after stdout, including Bun's script announcement.
+    let stdout = text
+        .rsplit_once("\n--- stderr ---\n")
+        .map_or(text.as_ref(), |(out, _)| out);
+    let line = stdout.trim_end().lines().next_back().unwrap_or_default();
     let Some((counts, duration)) = line.split_once(" in ") else {
         return false;
     };
@@ -272,7 +274,7 @@ fn pytest_only_skips(output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
-fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind> {
+fn classify_command(command: &str, success_output: Option<&str>, in_script: bool) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
         return None;
@@ -325,7 +327,7 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
     }
     // Make targets are project-defined and inherited MAKEFLAGS can silently skip recipes.
     match (program, words.next(), words.next()) {
-        ("tsc", None | Some("--noEmit"), None) if package.is_none() => Some(Kind::Build),
+        ("tsc", None | Some("--noEmit"), None) if in_script => Some(Kind::Build),
         ("cargo" | "go", Some("build" | "check" | "clippy"), _) => Some(Kind::Build),
         ("npm" | "pnpm" | "yarn", Some(script @ "test"), _)
         | (
@@ -334,8 +336,8 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
             Some(script @ ("build" | "typecheck" | "test")),
         ) => {
             // Inherited config can make a missing script exit zero without running anything.
-            let (exit, output) = package?;
-            if exit == 0 && !script_started(program, script, output) {
+            if in_script || success_output.is_some_and(|out| !script_started(program, script, out))
+            {
                 return None;
             }
             Some(if script == "test" {
@@ -344,11 +346,9 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
                 Kind::Build
             })
         }
-        ("go", Some("test"), _) if matches!(package, Some((0, out)) if go_tests_skipped(out)) => {
-            None
-        }
+        ("go", Some("test"), _) if success_output.is_some_and(go_tests_skipped) => None,
         ("pytest", _, _) | ("python" | "python3", Some("-m"), Some("pytest")) => {
-            if matches!(package, Some((0, out)) if pytest_only_skips(out)) {
+            if success_output.is_some_and(pytest_only_skips) {
                 return None;
             }
             Some(Kind::Test)
@@ -842,6 +842,32 @@ mod tests {
         assert!(matches!(
             classify("npm run build", 1, ""),
             Some(Kind::Build)
+        ));
+    }
+
+    #[test]
+    fn package_scripts_must_run_tests_to_verify_a_fix() {
+        for (command, output) in [
+            ("npm test", "> test\n> pytest -q\n1 skipped in 0.01s"),
+            (
+                "bun run test",
+                "1 skipped in 0.01s\n\n--- stderr ---\n$ python3 -m pytest -q\n",
+            ),
+            (
+                "pnpm test",
+                "> app@1 test\n> go test ./...\n?   \tlib\t[no test files]",
+            ),
+        ] {
+            assert!(classify(command, 0, output).is_none(), "{command}");
+            assert!(matches!(classify(command, 1, output), Some(Kind::Test)));
+        }
+        assert!(matches!(
+            classify(
+                "npm test",
+                0,
+                "> test\n> pytest -q\n1 passed, 1 skipped in 0.01s"
+            ),
+            Some(Kind::Test)
         ));
     }
 
