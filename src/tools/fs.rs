@@ -846,33 +846,42 @@ fn skip_dir_name(name: &str) -> bool {
     )
 }
 
+#[cfg(feature = "builtin-tools")]
+const SEARCH_FILE_LIMIT: usize = 2_000;
+
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-fn walk_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>, max: usize) {
-    if out.len() >= max {
-        return;
-    }
-    let entries = match std::fs::read_dir(root) {
-        Ok(e) => e,
-        Err(_) => return,
+fn walk_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
     };
     for entry in entries.flatten() {
-        if out.len() >= max {
-            return;
-        }
         let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
         if ft.is_dir() {
-            if skip_dir_name(&name) {
-                continue;
+            if !skip_dir_name(&entry.file_name().to_string_lossy()) && walk_files(&path, out) {
+                return true;
             }
-            walk_files(&path, out, max);
         } else if ft.is_file() {
+            if out.len() == SEARCH_FILE_LIMIT {
+                return true;
+            }
             out.push(path);
         }
+    }
+    false
+}
+
+#[cfg(feature = "builtin-tools")]
+fn search_output(mut output: String, empty: &str, partial: bool) -> String {
+    if output.is_empty() {
+        output.push_str(empty);
+    }
+    if partial {
+        format!("(partial search: limited to {SEARCH_FILE_LIMIT} files; narrow the path)\n{output}")
+    } else {
+        output
     }
 }
 
@@ -923,16 +932,17 @@ fn fff_grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<S
 fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<String, String> {
     let meta = root.metadata().map_err(|e| format!("{}: {e}", root.display()))?;
     let mut files = Vec::new();
-    if meta.is_file() {
+    let partial = if meta.is_file() {
         files.push(root);
+        false
     } else if meta.is_dir() {
         #[cfg(feature = "fff")]
         return fff_grep(root, pattern, context);
         #[cfg(not(feature = "fff"))]
-        walk_files(&root, &mut files, 2_000);
+        walk_files(&root, &mut files)
     } else {
         return Err(format!("{}: expected a file or directory", root.display()));
-    }
+    };
     let re = regex::Regex::new(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
     let mut out = String::new();
     let mut matches = 0usize;
@@ -988,11 +998,7 @@ fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<Strin
             matches += 1;
         }
     }
-    Ok(if out.is_empty() {
-        "(no matches)".to_string()
-    } else {
-        out
-    })
+    Ok(search_output(out, "(no matches)", partial))
 }
 
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
@@ -1012,11 +1018,12 @@ fn glob_to_regex(pattern: &str) -> Result<regex::Regex, String> {
 fn stdlib_find(root: &std::path::Path, pattern: &str) -> Result<String, String> {
     let re = glob_to_regex(pattern)?;
     let mut files = Vec::new();
-    if root.is_file() {
+    let partial = if root.is_file() {
         files.push(root.to_path_buf());
+        false
     } else {
-        walk_files(root, &mut files, 2_000);
-    }
+        walk_files(root, &mut files)
+    };
     let mut out = Vec::new();
     for path in files {
         let path_str = path.to_string_lossy();
@@ -1028,11 +1035,7 @@ fn stdlib_find(root: &std::path::Path, pattern: &str) -> Result<String, String> 
             }
         }
     }
-    Ok(if out.is_empty() {
-        "(no files found)".to_string()
-    } else {
-        out.join("\n")
-    })
+    Ok(search_output(out.join("\n"), "(no files found)", partial))
 }
 
 #[cfg(all(test, feature = "builtin-tools"))]

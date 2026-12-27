@@ -576,6 +576,35 @@ mod tests {
         assert!(find.content.contains("needle.rs"), "{}", find.content);
     }
 
+    #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
+    #[tokio::test]
+    async fn directory_search_distinguishes_a_miss_from_an_incomplete_scan() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(tmp.path().join("target")).unwrap();
+        std::fs::write(tmp.path().join("target/absent.rs"), "absent.rs").unwrap();
+        for i in 0..2_000 {
+            std::fs::File::create(src.join(i.to_string())).unwrap();
+        }
+        let args = r#"{"pattern":"absent.rs"}"#;
+        let found = fs::exec_find(ctx.clone(), args.into()).await;
+        let matched = fs::exec_grep(ctx.clone(), args.into()).await;
+        assert_eq!(found.content, "(no files found)");
+        assert_eq!(matched.content, "(no matches)");
+
+        std::fs::File::create(src.join("one-more")).unwrap();
+        for result in [
+            fs::exec_find(ctx.clone(), args.into()).await,
+            fs::exec_grep(ctx, args.into()).await,
+        ] {
+            assert!(!result.is_error);
+            assert!(result.content.contains("partial"), "{}", result.content);
+            assert!(result.content.contains("path"), "{}", result.content);
+        }
+    }
+
     #[tokio::test]
     async fn test_edit() {
         let tmp = TempDir::new().unwrap();
