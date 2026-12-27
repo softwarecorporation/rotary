@@ -417,6 +417,17 @@ impl Workspace {
             changes: Mutex::default(),
         })
     }
+
+    pub(crate) fn begin(self: &Arc<Self>) -> Mutation {
+        let mut changes = self.changes.lock();
+        changes.generation += 1;
+        changes.running += 1;
+        Mutation {
+            workspace: Arc::clone(self),
+            // A check cannot certify an overlapping write, in either start order.
+            started_at: (changes.running == 1).then_some(changes.generation),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -425,11 +436,14 @@ struct Changes {
     running: usize,
 }
 
-pub(super) struct Mutation(Arc<Workspace>);
+pub(crate) struct Mutation {
+    workspace: Arc<Workspace>,
+    started_at: Option<u64>,
+}
 
 impl Drop for Mutation {
     fn drop(&mut self) {
-        self.0.changes.lock().running -= 1;
+        self.workspace.changes.lock().running -= 1;
     }
 }
 
@@ -458,13 +472,9 @@ impl Feedback {
         };
         let mut state = self.state.lock();
         state.stale = Some(reason);
-        let mut changes = self.workspace.changes.lock();
-        changes.generation += 1;
-        changes.running += 1;
-        // A check cannot certify an overlapping write, in either start order.
-        // Process and write calls are serialized within this agent.
-        state.started_at = (changes.running == 1).then_some(changes.generation);
-        Some(Mutation(Arc::clone(&self.workspace)))
+        let mutation = self.workspace.begin();
+        state.started_at = mutation.started_at;
+        Some(mutation)
     }
 }
 
@@ -887,15 +897,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn check_unchanged(root: &Path) -> [ToolCall; 1] {
+        use std::os::unix::fs::PermissionsExt;
+        let cargo = root.join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\ntest ! -f changed\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        [call("c", "bash", json!({"command":"PATH=. cargo check"}))]
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn shared_workers_invalidate_checks_without_sharing_results() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let isolated = root.path().join(".rx4/worktrees/worker");
         std::fs::create_dir_all(&isolated).unwrap();
-        let cargo = root.path().join("cargo");
-        std::fs::write(&cargo, "#!/bin/sh\ntest ! -f changed\n").unwrap();
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let check = check_unchanged(root.path());
         let mut lead = agent(root.path());
         lead.set_feedback_enabled(true);
         let worker = |path: &Path| {
@@ -910,7 +926,6 @@ mod tests {
         };
         let shared = worker(root.path());
         let separate = worker(&isolated);
-        let check = [call("c", "bash", json!({"command":"PATH=. cargo check"}))];
         let write = [call("w", "write", json!({"path":"changed","content":"x"}))];
         let ctx = Arc::new(lead.tool_context());
         lead.execute_tools_sync(&check, &ctx, None).await;
@@ -933,6 +948,44 @@ mod tests {
         lead.execute_tools_sync(&check, &ctx, None).await;
         let (rerun, overlay) = lead.verification_state().unwrap();
         assert!(!rerun.success && overlay.contains("\"fresh\""), "{overlay}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_process_can_edit_after_a_check_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let check = check_unchanged(root.path());
+        let mut runner = agent(root.path());
+        runner.set_feedback_enabled(true);
+        let ctx = Arc::new(runner.tool_context());
+        let spawn = [call(
+            "start",
+            "exec",
+            json!({"action":"spawn","program":"/bin/sh","args":["-c","read go && : > changed"]}),
+        )];
+        let results = runner.execute_tools_sync(&spawn, &ctx, None).await;
+        let process: crate::tools::exec::ExecProcess =
+            serde_json::from_str(&results[0].content).unwrap();
+        runner.execute_tools_sync(&check, &ctx, None).await;
+        runner.write_stdin(&process.process_id, b"go\n").unwrap();
+        assert_eq!(
+            runner.wait_exec(&process.process_id).unwrap().exit_code,
+            Some(0)
+        );
+        assert!(root.path().join("changed").exists());
+        let (previous, overlay) = runner.verification_state().unwrap();
+        assert!(
+            previous.success && overlay.contains("\"stale\""),
+            "{overlay}"
+        );
+        runner.execute_tools_sync(&check, &ctx, None).await;
+        let (rerun, overlay) = runner.verification_state().unwrap();
+        assert!(!rerun.success && overlay.contains("\"fresh\""), "{overlay}");
+
+        let direct = runner.spawn_exec("rm", &["changed".into()]).unwrap();
+        runner.wait_exec(&direct.process_id).unwrap();
+        assert!(!root.path().join("changed").exists());
+        assert!(runner.verification_state().unwrap().1.contains("\"stale\""));
     }
 
     #[cfg(unix)]

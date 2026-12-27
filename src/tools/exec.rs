@@ -1,3 +1,4 @@
+use crate::agent::feedback::{Mutation, Workspace};
 use crate::agent::{ToolContext, ToolFuture, ToolResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub struct ExecSession {
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     protocol_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+    // The program can still write after spawn returns, even during a cleanup retry.
+    _mutation: Option<Mutation>,
 }
 
 #[derive(Default)]
@@ -116,7 +119,7 @@ impl ExecRegistry {
     }
 
     pub fn spawn(self: &Arc<Self>, program: &str, args: &[String]) -> Result<ExecProcess, String> {
-        self.spawn_in(program, args, None)
+        self.spawn_in(program, args, None, None)
     }
 
     pub(crate) fn spawn_in(
@@ -124,6 +127,7 @@ impl ExecRegistry {
         program: &str,
         args: &[String],
         workspace: Option<&std::path::Path>,
+        verification: Option<&Arc<Workspace>>,
     ) -> Result<ExecProcess, String> {
         let mut sessions = self.sessions.lock();
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -142,6 +146,7 @@ impl ExecRegistry {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        let mutation = verification.map(Workspace::begin);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {program}: {e}"))?;
@@ -167,6 +172,7 @@ impl ExecRegistry {
                 stdout_thread,
                 stderr_thread,
                 protocol_done: None,
+                _mutation: mutation,
             },
         );
         Ok(ExecProcess { process_id })
@@ -248,6 +254,7 @@ impl ExecRegistry {
                     stdout_thread: None,
                     stderr_thread: None,
                     protocol_done: Some(done.clone()),
+                    _mutation: None,
                 },
             );
             Ok(ProtocolProcess {
@@ -1002,7 +1009,16 @@ fn execute_exec(ctx: Arc<ToolContext>, args: String) -> ToolResult {
                 return ToolResult::err("exec", "program required");
             };
             let spawn_args = parse_args(&args);
-            match registry.spawn_in(&program, &spawn_args, Some(&ctx.workspace_root)) {
+            let verification = ctx
+                .subagent_authority
+                .as_ref()
+                .and_then(|a| a.verification_workspace.as_ref());
+            match registry.spawn_in(
+                &program,
+                &spawn_args,
+                Some(&ctx.workspace_root),
+                verification,
+            ) {
                 Ok(proc) => {
                     push_lifecycle(
                         &ctx,
