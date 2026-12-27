@@ -720,7 +720,7 @@ pub struct Agent {
     subagent_manager_attached: bool,
     subscribers: Vec<Subscriber>,
     pub messages: Arc<RwLock<Vec<Message>>>,
-    feedback: Option<parking_lot::Mutex<feedback::State>>,
+    feedback: Option<feedback::Feedback>,
     tool_cache: Cache<String, ToolResult>,
     pub budget: Option<AgentBudget>,
     pub pricing_registry: PricingRegistry,
@@ -1105,7 +1105,7 @@ impl Agent {
             budget: self.remaining_subagent_budget(),
             pricing_registry: self.pricing_registry.clone(),
             max_tool_iterations: self.max_tool_iterations,
-            feedback_enabled: self.feedback.is_some(),
+            verification_workspace: self.feedback.as_ref().map(|f| Arc::clone(&f.workspace)),
             bash_inspection_handler: self
                 .exec
                 .settlement_control()
@@ -1140,7 +1140,10 @@ impl Agent {
         self.budget = budget;
         self.pricing_registry.clone_from(&authority.pricing_registry);
         self.max_tool_iterations = max_tool_iterations.max(1);
-        self.set_feedback_enabled(authority.feedback_enabled);
+        self.feedback = authority
+            .verification_workspace
+            .as_ref()
+            .map(|workspace| feedback::Feedback::new(&self.workspace_root, Some(workspace)));
         self.exec
             .settlement_control()
             .bash_inspection_handler
@@ -1201,6 +1204,9 @@ impl Agent {
     pub fn set_workspace_root(&mut self, path: impl Into<std::path::PathBuf>) {
         let new_root = path.into();
         if new_root != self.workspace_root {
+            if let Some(feedback) = &mut self.feedback {
+                feedback.workspace = feedback::Workspace::new(&new_root);
+            }
             self.invalidate_verification("workspace changed");
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1784,8 +1790,8 @@ impl Agent {
         self.steering.take_pending();
         self.messages.write().clear();
         self.session.write().clear();
-        if let Some(state) = &self.feedback {
-            *state.lock() = feedback::State::default();
+        if let Some(feedback) = &self.feedback {
+            *feedback.state.lock() = feedback::State::default();
         }
         if let Some(discovery) = &self.progressive_mcp {
             discovery.clear();
@@ -2800,17 +2806,12 @@ impl Agent {
                 }
                 let synthetic = self.progressive_mcp.is_some()
                     && progressive_mcp::is_synthetic(&self.tools, normalize_tool_name(&call.name));
-                let capture = if self.feedback.is_some() && !synthetic {
-                    // A failed or cancelled process may still have changed the workspace.
-                    match self.tools.effect_of(normalize_tool_name(&call.name)) {
-                        ToolEffect::Process => self.invalidate_verification("process"),
-                        ToolEffect::Write => self.invalidate_verification("edit"),
-                        _ => (),
-                    }
-                    (!hedgeable[idx]).then(feedback::CaptureSlot::default)
-                } else {
-                    None
-                };
+                let feedback = self.feedback.as_ref().filter(|_| !synthetic);
+                // A failed or cancelled process may still have changed the workspace.
+                let mutation = feedback
+                    .and_then(|f| f.begin(self.tools.effect_of(normalize_tool_name(&call.name))));
+                let capture =
+                    (feedback.is_some() && !hedgeable[idx]).then(feedback::CaptureSlot::default);
                 let dispatch_capture = capture.clone();
                 #[cfg(feature = "script")]
                 let (ctx, script_dispatch) = if normalize_tool_name(&call.name) == "script" {
@@ -2879,6 +2880,7 @@ impl Agent {
                     } else {
                         run.await
                     };
+                    drop(mutation);
                     let _ = tx.send((task_call, result)).await;
                 });
                 tasks.push(BatchTask {

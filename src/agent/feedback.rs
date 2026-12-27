@@ -1,5 +1,5 @@
 //! Observe completed builtins, never run a checker or re-open a model-supplied path.
-use super::{Agent, Event, ToolContext, ToolResult};
+use super::{Agent, Event, ToolContext, ToolEffect, ToolResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -404,11 +404,76 @@ impl Summary {
     }
 }
 
+/// Shared by a delegation tree only while its agents use the same checkout.
+pub(crate) struct Workspace {
+    root: PathBuf,
+    changes: Mutex<Changes>,
+}
+
+impl Workspace {
+    pub(super) fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            root: root.to_owned(),
+            changes: Mutex::default(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    generation: u64,
+    running: usize,
+}
+
+pub(super) struct Mutation(Arc<Workspace>);
+
+impl Drop for Mutation {
+    fn drop(&mut self) {
+        self.0.changes.lock().running -= 1;
+    }
+}
+
+pub(super) struct Feedback {
+    pub(super) workspace: Arc<Workspace>,
+    pub(super) state: Mutex<State>,
+}
+
+impl Feedback {
+    pub(super) fn new(root: &Path, parent: Option<&Arc<Workspace>>) -> Self {
+        let workspace = match parent {
+            Some(shared) if shared.root == root => Arc::clone(shared),
+            _ => Workspace::new(root),
+        };
+        Self {
+            workspace,
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn begin(&self, effect: ToolEffect) -> Option<Mutation> {
+        let reason = match effect {
+            ToolEffect::Process => "process",
+            ToolEffect::Write => "edit",
+            _ => return None,
+        };
+        let mut state = self.state.lock();
+        state.stale = Some(reason);
+        let mut changes = self.workspace.changes.lock();
+        changes.generation += 1;
+        changes.running += 1;
+        // A check cannot certify an overlapping write, in either start order.
+        // Process and write calls are serialized within this agent.
+        state.started_at = (changes.running == 1).then_some(changes.generation);
+        Some(Mutation(Arc::clone(&self.workspace)))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     latest: Option<Arc<Summary>>,
     #[cfg(feature = "builtin-tools")]
     key: Option<[u8; 32]>,
+    started_at: Option<u64>,
     stale: Option<&'static str>,
 }
 
@@ -418,24 +483,27 @@ impl Agent {
     /// Disabled by default. No additional commands or filesystem reads are issued.
     pub fn set_feedback_enabled(&mut self, enabled: bool) {
         if enabled != self.feedback.is_some() {
-            self.feedback = enabled.then(Mutex::default);
+            self.feedback = enabled.then(|| Feedback::new(&self.workspace_root, None));
         }
     }
 
     pub(super) fn invalidate_verification(&self, reason: &'static str) {
-        if let Some(state) = &self.feedback {
-            state.lock().stale = Some(reason);
+        if let Some(feedback) = &self.feedback {
+            feedback.state.lock().stale = Some(reason);
         }
     }
 
     pub(super) fn verification_state(&self) -> Option<(Arc<Summary>, String)> {
-        let state = self.feedback.as_ref()?;
+        let feedback = self.feedback.as_ref()?;
         let summary = self.session.read().verification.clone()?;
         // Only the live allocation from our dispatch is eligible for freshness. Even an
         // identical summary deserialized into this same Agent is historical evidence.
-        let state = state.lock();
+        let state = feedback.state.lock();
         let reason = match &state.latest {
-            Some(current) if Arc::ptr_eq(current, &summary) => state.stale,
+            Some(current) if Arc::ptr_eq(current, &summary) => state.stale.or_else(|| {
+                (state.started_at != Some(feedback.workspace.changes.lock().generation))
+                    .then_some("shared workspace activity")
+            }),
             _ => Some("resume"),
         };
         let freshness = if reason.is_some() { "stale" } else { "fresh" };
@@ -477,11 +545,11 @@ impl Agent {
             }
             #[cfg(feature = "builtin-tools")]
             Some(Capture::Verification(mut summary, key)) => {
-                let Some(state) = &self.feedback else {
+                let Some(feedback) = &self.feedback else {
                     return false;
                 };
                 let mut session = self.session.write();
-                let mut state = state.lock();
+                let mut state = feedback.state.lock();
                 if let Some(old) = state.latest.as_ref().filter(|s| {
                     session
                         .verification
@@ -504,11 +572,9 @@ impl Agent {
                     .push_str(&format!("{MARKER}{}", json!(summary)));
                 let summary = Arc::new(summary);
                 session.verification = Some(summary.clone());
-                *state = State {
-                    latest: Some(summary),
-                    key: Some(key),
-                    stale: None,
-                };
+                state.latest = Some(summary);
+                state.key = Some(key);
+                state.stale = None;
             }
             None => (),
         }
@@ -818,6 +884,55 @@ mod tests {
         let results = runner.execute_tools_sync(&calls, &ctx, None).await;
         assert!(results[0].spill.is_some());
         assert!(results[0].content.contains("(exit code: 23)"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_workers_invalidate_checks_without_sharing_results() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let isolated = root.path().join(".rx4/worktrees/worker");
+        std::fs::create_dir_all(&isolated).unwrap();
+        let cargo = root.path().join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\ntest ! -f changed\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut lead = agent(root.path());
+        lead.set_feedback_enabled(true);
+        let worker = |path: &Path| {
+            let mut child = agent(path);
+            child.inherit_subagent_authority(
+                &lead.subagent_authority(),
+                crate::permissions::Policy::full_access(),
+                None,
+                10,
+            );
+            child
+        };
+        let shared = worker(root.path());
+        let separate = worker(&isolated);
+        let check = [call("c", "bash", json!({"command":"PATH=. cargo check"}))];
+        let write = [call("w", "write", json!({"path":"changed","content":"x"}))];
+        let ctx = Arc::new(lead.tool_context());
+        lead.execute_tools_sync(&check, &ctx, None).await;
+        assert!(shared.verification_state().is_none());
+        let result = separate
+            .execute_tools_sync(&write, &Arc::new(separate.tool_context()), None)
+            .await;
+        assert!(isolated.join("changed").exists(), "{result:?}");
+        assert!(lead.verification_state().unwrap().1.contains("\"fresh\""));
+
+        shared
+            .execute_tools_sync(&write, &Arc::new(shared.tool_context()), None)
+            .await;
+        assert!(root.path().join("changed").exists());
+        let (previous, overlay) = lead.verification_state().unwrap();
+        assert!(
+            previous.success && overlay.contains("\"stale\""),
+            "{overlay}"
+        );
+        lead.execute_tools_sync(&check, &ctx, None).await;
+        let (rerun, overlay) = lead.verification_state().unwrap();
+        assert!(!rerun.success && overlay.contains("\"fresh\""), "{overlay}");
     }
 
     #[cfg(unix)]

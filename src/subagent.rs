@@ -114,8 +114,8 @@ pub struct SubagentBudget {
 /// with [`SubagentManager::with_authority`] applies it to every child, carrying
 /// host policy, custom authorization and approval gates, sandboxing, active
 /// scope, model prices and the parent's remaining budget. Child configuration
-/// can only narrow that authority. Workers inherit the feedback setting, never
-/// the parent's verification history.
+/// can only narrow that authority. Workers sharing a checkout invalidate each
+/// other's checks, but never inherit verification history.
 ///
 /// A manager without this snapshot remains a host-owned capability: its
 /// explicit [`SubagentConfig`] is authoritative for backward compatibility.
@@ -137,7 +137,7 @@ pub struct SubagentAuthority {
     pub(crate) budget: Option<AgentBudget>,
     pub(crate) pricing_registry: crate::cost::PricingRegistry,
     pub(crate) max_tool_iterations: usize,
-    pub(crate) feedback_enabled: bool,
+    pub(crate) verification_workspace: Option<Arc<crate::agent::feedback::Workspace>>,
     pub(crate) bash_inspection_handler: Option<crate::tools::exec::BashInspectionHandler>,
 }
 
@@ -155,7 +155,7 @@ impl std::fmt::Debug for SubagentAuthority {
             .field("os_sandbox_failed", &self.os_sandbox_failed)
             .field("budget", &self.budget)
             .field("max_tool_iterations", &self.max_tool_iterations)
-            .field("feedback_enabled", &self.feedback_enabled)
+            .field("feedback_enabled", &self.verification_workspace.is_some())
             .finish()
     }
 }
