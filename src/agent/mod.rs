@@ -3267,10 +3267,12 @@ impl Agent {
                     resolved_name,
                     call.arguments
                 );
-                // Workers finish independently of parent writes. Tracked reads refresh hashline visibility.
+                // Workers and editors can change the workspace without invalidating this agent's cache.
                 let cacheable_read = effect == ToolEffect::Read
-                    && resolved_name != "list_subagents"
-                    && !(reads.is_some() && resolved_name == "read");
+                    && !matches!(
+                        resolved_name.as_str(),
+                        "read" | "grep" | "find" | "ls" | "list_subagents"
+                    );
                 if cacheable_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);

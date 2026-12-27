@@ -302,6 +302,30 @@ mod tests {
             .1
     }
 
+    #[cfg(feature = "builtin-tools")]
+    #[tokio::test]
+    async fn repeated_queries_observe_external_workspace_changes() {
+        let (dir, agent) = fixture();
+        let queries = [
+            ("read", READ, "updated"),
+            ("grep", r#"{"path":"a","pattern":"updated"}"#, "updated"),
+            ("ls", r#"{"path":"."}"#, "added.txt"),
+            #[cfg(not(feature = "fff"))]
+            ("find", r#"{"path":".","pattern":"added.txt"}"#, "added.txt"),
+        ];
+        for changed in [false, true] {
+            if changed {
+                std::fs::write(dir.path().join("a"), "updated").unwrap();
+                std::fs::write(dir.path().join("added.txt"), "new").unwrap();
+            }
+            for (name, args, needle) in queries {
+                let result = run(&agent, name, args).await;
+                assert!(!result.is_error, "{}", result.content);
+                assert_eq!(result.content.contains(needle), changed, "{name}");
+            }
+        }
+    }
+
     #[cfg(all(unix, feature = "builtin-tools"))]
     #[tokio::test]
     async fn timeout_preserves_shell_output_and_changes_to_the_workspace() {
