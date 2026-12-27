@@ -274,6 +274,27 @@ fn pytest_only_skips(output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
+fn bun_tests_skipped(output: &str) -> bool {
+    let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
+    let text = String::from_utf8_lossy(tail);
+    let mut lines = text.lines().rev().map(str::trim);
+    while let Some(line) = lines.next() {
+        // Bun includes skipped and todo cases in “Ran”. Prefer the final pass count to test logs.
+        if line.starts_with("Ran ") && line.contains(" across ") {
+            return lines.find_map(|s| s.strip_suffix(" pass")?.parse::<u32>().ok()) == Some(0);
+        }
+        if matches!(
+            line,
+            "No tests found!" | "The following filters did not match any test files:"
+        ) || (line.starts_with("error: regex ") && line.contains(" matched 0 tests."))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "builtin-tools")]
 fn classify_command(command: &str, success_output: Option<&str>, in_script: bool) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
@@ -347,6 +368,7 @@ fn classify_command(command: &str, success_output: Option<&str>, in_script: bool
             })
         }
         ("go", Some("test"), _) if success_output.is_some_and(go_tests_skipped) => None,
+        ("bun", Some("test"), _) if success_output.is_some_and(bun_tests_skipped) => None,
         ("pytest", _, _) | ("python" | "python3", Some("-m"), Some("pytest")) => {
             if success_output.is_some_and(pytest_only_skips) {
                 return None;
@@ -869,6 +891,25 @@ mod tests {
             ),
             Some(Kind::Test)
         ));
+    }
+
+    #[test]
+    fn bun_must_run_a_test_to_verify_a_fix() {
+        let command = "bun test --pass-with-no-tests";
+        for output in [
+            "No tests found!\n\nTests need a matching filename",
+            "The following filters did not match any test files:\n missing",
+            "error: regex \"absent\" matched 0 tests. Searched 1 file (skipping 4 tests) [9.00ms]",
+            " 0 pass\n 0 fail\nRan 0 tests across 1 file. [9.00ms]",
+            " 0 pass\n 1 skip\n 0 fail\nRan 1 test across 1 file. [9.00ms]",
+            " 0 pass\n 1 todo\n 0 fail\nRan 1 test across 1 file. [9.00ms]",
+        ] {
+            assert!(classify(command, 0, output).is_none(), "{output}");
+            assert!(classify("bun run test", 0, &format!("$ bun test\n{output}")).is_none());
+            assert!(matches!(classify(command, 1, output), Some(Kind::Test)));
+        }
+        let mixed = "No tests found!\n 0 pass\n 1 pass\n 1 skip\n 0 fail\nRan 2 tests across 1 file. [9.00ms]";
+        assert!(matches!(classify(command, 0, mixed), Some(Kind::Test)));
     }
 
     #[test]
