@@ -674,16 +674,16 @@ fn inspect_linux_group(
     root: &std::path::Path,
     pid: u32,
     timeout: Duration,
-    output: std::io::Result<Vec<u8>>,
+    output: Result<Vec<u8>, InspectionError>,
 ) -> Result<bool, String> {
     match output {
         Ok(bytes) => process_group_from_ps(pid, bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+        Err(e @ (InspectionError::TimedOut | InspectionError::Failed(_))) => {
             inspect_proc_group(root, pid, timeout).map_err(|fallback| {
                 format!("{e}; process group inspection via /proc failed: {fallback}")
             })
         }
-        Err(e) => Err(e.to_string()),
+        Err(InspectionError::Io(e)) => Err(e.to_string()),
     }
 }
 
@@ -818,12 +818,23 @@ fn process_group_stopped(pid: u32, table: &str) -> Result<bool, String> {
 }
 
 #[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+enum InspectionError {
+    #[error("process inspection command timed out")]
+    TimedOut,
+    #[error("process inspection command failed: {0}")]
+    Failed(std::process::ExitStatus),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+#[cfg(unix)]
 fn bounded_control_command(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, ErrorKind};
+) -> Result<Vec<u8>, InspectionError> {
+    use std::io::Error;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -850,15 +861,12 @@ fn bounded_control_command(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(Error::new(
-                    ErrorKind::TimedOut,
-                    "process inspection command timed out",
-                ));
+                break Err(InspectionError::TimedOut);
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(Error::other(format!("process inspection wait failed: {e}")));
+                break Err(Error::other(format!("process inspection wait failed: {e}")).into());
             }
         }
     };
@@ -866,11 +874,12 @@ fn bounded_control_command(
         .join()
         .map_err(|_| Error::other("process inspection reader failed"))?
         .map_err(|e| Error::other(format!("process inspection read failed: {e}")))?;
-    if !status?.success() {
-        return Err(Error::other("process inspection command failed"));
-    }
     if bytes.len() > 1024 * 1024 {
-        return Err(Error::other("process inspection output exceeded limit"));
+        return Err(Error::other("process inspection output exceeded limit").into());
+    }
+    let status = status?;
+    if !status.success() {
+        return Err(InspectionError::Failed(status));
     }
     Ok(bytes)
 }
@@ -1179,29 +1188,34 @@ mod tests {
         fs::create_dir(root.join(pid.to_string())).unwrap();
         let mounts = root.join("self/mounts");
         fs::write(&mounts, "proc /proc proc rw 0 0\n").unwrap();
-        let inspect = || {
-            inspect_linux_group(
-                root,
-                pid,
-                Duration::from_millis(100),
-                Err(std::io::ErrorKind::TimedOut.into()),
-            )
-        };
+        let from_ps = |output| inspect_linux_group(root, pid, Duration::from_millis(100), output);
+        let inspect = || from_ps(Err(InspectionError::TimedOut));
         let record =
             |n, group, state| format!("{n} (sh) {state} 1 {group} {}1 0\n", "0 ".repeat(14));
         assert!(inspect().is_err());
         fs::write(root.join("self/stat"), record(pid, pid, 'Z')).unwrap();
         assert!(inspect().unwrap());
         // A visible zombie cannot override a live ps result or unrelated helper failure.
-        let from_ps = |output| inspect_linux_group(root, pid, Duration::from_millis(100), output);
         assert!(!from_ps(Ok(format!("{pid} R\n").into_bytes())).unwrap());
-        assert!(from_ps(Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(from_ps(Ok(b"malformed".to_vec())).is_err());
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(from_ps(Err(denied.into())).is_err());
+        let inspector = |command| {
+            from_ps(bounded_control_command(
+                "/bin/sh",
+                &["-c", command],
+                Duration::from_secs(2),
+            ))
+        };
+        assert!(inspector("exit 7").unwrap());
+        assert!(inspector("kill -KILL $$").unwrap());
         let member = root.join(child.to_string());
         fs::create_dir(&member).unwrap();
         assert!(inspect_proc_group(root, pid, Duration::from_millis(5)).is_err());
         let stat = member.join("stat");
         fs::write(&stat, record(child, pid, 'S')).unwrap();
         assert!(!inspect().unwrap());
+        assert!(!inspector("echo '1 Z'; exit 7").unwrap());
         fs::write(&stat, record(child, child, 'R')).unwrap();
         assert!(inspect().unwrap());
         fs::write(&stat, "malformed").unwrap();
@@ -1210,6 +1224,7 @@ mod tests {
         assert!(inspect().unwrap());
         fs::write(&mounts, "proc /proc proc rw,hidepid=2 0 0\n").unwrap();
         assert!(inspect().is_err());
+        assert!(inspector("exit 7").is_err());
     }
 
     #[cfg(unix)]
@@ -1401,7 +1416,7 @@ mod tests {
         let start = Instant::now();
         let error =
             bounded_control_command("/bin/sleep", &["10"], Duration::from_millis(20)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(matches!(error, InspectionError::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(bounded_control_command(
             "/nonexistent-rx4-inspector",
