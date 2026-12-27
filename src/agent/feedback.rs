@@ -236,6 +236,42 @@ fn go_tests_skipped(output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
+fn pytest_only_skips(output: &str) -> bool {
+    // A skip in a progress line is not the final, timed pytest summary.
+    let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
+    let text = String::from_utf8_lossy(tail);
+    let line = text.trim_end().lines().next_back().unwrap_or_default();
+    let Some((counts, duration)) = line.split_once(" in ") else {
+        return false;
+    };
+    let Some(seconds) = duration
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.strip_suffix('s'))
+    else {
+        return false;
+    };
+    if seconds.parse::<f64>().is_err() {
+        return false;
+    }
+    let mut skipped = false;
+    for part in counts.trim_start_matches('=').trim().split(", ") {
+        let Some((n, status)) = part.split_once(' ') else {
+            return false;
+        };
+        if !n.parse::<u32>().is_ok_and(|n| n > 0) {
+            return false;
+        }
+        match status {
+            "skipped" => skipped = true,
+            "deselected" | "warning" | "warnings" => (),
+            _ => return false,
+        }
+    }
+    skipped
+}
+
+#[cfg(feature = "builtin-tools")]
 fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
@@ -311,9 +347,13 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
         ("go", Some("test"), _) if matches!(package, Some((0, out)) if go_tests_skipped(out)) => {
             None
         }
-        ("cargo" | "go" | "bun", Some("test"), _)
-        | ("pytest" | "jest" | "vitest", _, _)
-        | ("python" | "python3", Some("-m"), Some("pytest")) => Some(Kind::Test),
+        ("pytest", _, _) | ("python" | "python3", Some("-m"), Some("pytest")) => {
+            if matches!(package, Some((0, out)) if pytest_only_skips(out)) {
+                return None;
+            }
+            Some(Kind::Test)
+        }
+        ("cargo" | "go" | "bun", Some("test"), _) | ("jest" | "vitest", _, _) => Some(Kind::Test),
         _ => None,
     }
 }
@@ -830,6 +870,34 @@ mod tests {
                 classify("go test ./...", 0, &text),
                 Some(Kind::Test)
             ));
+        }
+    }
+
+    #[test]
+    fn pytest_skips_alone_do_not_verify_a_fix() {
+        for command in ["pytest -q", "python3 -m pytest -k skip"] {
+            for output in [
+                "1 skipped in 0.01s",
+                "=== 2 skipped, 3 deselected in 0.02s ===",
+                "1 skipped, 2 warnings in 70.01s (0:01:10)",
+            ] {
+                assert!(
+                    classify(command, 0, output).is_none(),
+                    "{command}: {output}"
+                );
+                assert!(matches!(classify(command, 1, output), Some(Kind::Test)));
+            }
+            for output in [
+                "1 passed, 2 skipped in 0.01s",
+                "2 skipped, 1 xfailed in 0.01s",
+                "2 skipped in 0.01s\n1 passed in 0.02s",
+                "1 passed in 0.02s\n1 skipped in teardown",
+            ] {
+                assert!(
+                    matches!(classify(command, 0, output), Some(Kind::Test)),
+                    "{output}"
+                );
+            }
         }
     }
 
