@@ -2855,6 +2855,8 @@ impl Agent {
                 let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
+                // A host executor named bash is interruptible in a pipeline or
+                // as a hedged read. Ordinary Process calls still run to completion.
                 let interruptible = in_pipeline || hedging && hedgeable[idx];
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());

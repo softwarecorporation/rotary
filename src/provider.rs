@@ -421,7 +421,15 @@ fn provider_events<B: AsRef<[u8]> + Send + 'static, E: std::fmt::Display + Send 
     // a truncated response into a successful completion.
     let mut parser = crate::sse::SseParser::new();
     let sse_stream = bytes
-        .map_ok(move |chunk| stream::iter(parser.feed(chunk.as_ref()).into_iter().map(Ok::<_, E>)))
+        .map_ok(Some)
+        .chain(stream::iter([Ok(None)]))
+        .map_ok(move |chunk| {
+            let events = match chunk {
+                Some(chunk) => parser.feed(chunk.as_ref()),
+                None => parser.eof_error().into_iter().collect(),
+            };
+            stream::iter(events.into_iter().map(Ok::<_, E>))
+        })
         .try_flatten();
     let initial = Some((sse_stream, provider_id, StreamState::default()));
     let mapped = stream::unfold(initial, |next| async move {
@@ -458,7 +466,14 @@ fn provider_events<B: AsRef<[u8]> + Send + 'static, E: std::fmt::Display + Send 
             Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
                 Ok(json) => events = parse_sse_events(&json, &provider_id, &mut state),
                 Err(_) if event.event == "error" => {
-                    events.push(Err(ProviderError::Stream(event.data)))
+                    let data = event.data;
+                    let end = crate::tools::spill::char_boundary_at(&data, 1024);
+                    let message = if end < data.len() {
+                        format!("{}… ({} bytes)", &data[..end], data.len())
+                    } else {
+                        data
+                    };
+                    events.push(Err(ProviderError::Stream(message)))
                 }
                 Err(e) => debug!("sse parse error: {e}"),
             },
@@ -1046,6 +1061,42 @@ mod tests {
             ));
             assert!(events.next().await.is_none());
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn invalid_utf8_at_eof_does_not_complete_a_partial_anthropic_response() {
+        use futures::{stream, StreamExt};
+
+        let text = b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+        for tail in [&b"data: \xff"[..], &b"data: \xe2\x82"[..]] {
+            let bytes = stream::iter([&text[..], tail].map(Ok::<_, std::io::Error>));
+            let mut events = provider_events(bytes, "anthropic".into());
+            assert!(
+                matches!(events.next().await, Some(Ok(StreamEvent::Delta(s))) if s == "partial")
+            );
+            assert!(
+                matches!(events.next().await, Some(Err(ProviderError::Stream(e))) if e.contains("utf8"))
+            );
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn raw_stream_errors_keep_a_bounded_utf8_prefix_and_original_size() {
+        use futures::{stream, StreamExt};
+
+        let data = "界".repeat(2000);
+        let body = format!("event: error\ndata: {data}\n\n");
+        let bytes = stream::iter([Ok::<_, std::io::Error>(body)]);
+        let mut events = provider_events(bytes, "anthropic".into());
+        let Some(Err(ProviderError::Stream(error))) = events.next().await else {
+            panic!("expected a stream error");
+        };
+        assert!(error.starts_with('界') && error.len() < 1100);
+        assert!(error.contains("6000 bytes"));
+        assert!(events.next().await.is_none());
     }
 
     #[cfg(feature = "providers")]
