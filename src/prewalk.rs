@@ -147,6 +147,12 @@ fn shell_mutates(args: &str) -> bool {
     if crate::permissions::has_unsupported_shell_syntax(cmd) || has_pipe_or_subshell(cmd) {
         return true;
     }
+    crate::permissions::shell_segments(cmd)
+        .iter()
+        .any(|seg| segment_mutates(seg))
+}
+
+fn segment_mutates(cmd: &str) -> bool {
     if has_mutating_flags(cmd) {
         return true;
     }
@@ -200,6 +206,11 @@ fn has_pipe_or_subshell(command: &str) -> bool {
             b'"' => {
                 in_double = true;
                 i += 1;
+                continue;
+            }
+            // `||` separates commands; only a single `|` starts a pipeline.
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                i += 2;
                 continue;
             }
             b'|' | b'(' | b')' => return true,
@@ -317,6 +328,44 @@ mod tests {
         let mut p = Prewalk::new("big", Some("smol".into()));
         assert!(p.record_tool("bash", Some(r#"{"command":"find . -delete"}"#)));
         assert!(p.is_switched());
+    }
+
+    #[test]
+    fn compound_shell_writes_mutate() {
+        for command in ["true && rm file", "ls ; mv a b", "echo hi || rm file"] {
+            let args = serde_json::json!({"command": command}).to_string();
+            assert!(shell_mutates(&args), "{command}");
+        }
+    }
+
+    #[test]
+    fn compound_readonly_shell_does_not_switch() {
+        for command in [
+            "true && ls",
+            "false || pwd",
+            "ls; echo ok",
+            "echo 'a; rm file' && pwd",
+            "echo \"a && rm file\"; pwd",
+        ] {
+            let args = serde_json::json!({"command": command}).to_string();
+            let mut p = Prewalk::new("big", Some("smol".into()));
+            assert!(!p.record_tool("bash", Some(&args)), "{command}");
+            assert!(!p.is_switched(), "{command}");
+            assert_eq!(p.current_model(), "big", "{command}");
+        }
+    }
+
+    #[test]
+    fn compound_shell_first_write_switches_one_way() {
+        let mut p = Prewalk::new("big", Some("smol".into()));
+        assert!(!p.record_tool("bash", Some(r#"{"command":"true && ls"}"#)));
+        assert_eq!(p.current_model(), "big");
+        assert!(p.record_tool("bash", Some(r#"{"command":"true && rm file"}"#)));
+        assert!(p.is_switched());
+        assert_eq!(p.current_model(), "smol");
+        assert!(!p.record_tool("bash", Some(r#"{"command":"true && rm file"}"#)));
+        assert!(!p.record_tool("bash", Some(r#"{"command":"true && ls"}"#)));
+        assert_eq!(p.current_model(), "smol");
     }
 
     #[test]
