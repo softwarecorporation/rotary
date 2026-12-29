@@ -88,6 +88,8 @@ pub struct SseParser {
     scan: usize,
     /// Whether the BOM has been checked/stripped yet.
     bom_checked: bool,
+    /// A CR at the end of a chunk already ended its line.
+    skip_lf: bool,
     /// Accumulator for the event currently being built.
     current: SseEvent,
     /// Whether `current` has received any non-comment field yet.
@@ -102,6 +104,7 @@ impl Default for SseParser {
             buf: Vec::new(),
             scan: 0,
             bom_checked: false,
+            skip_lf: false,
             current: SseEvent::message(),
             has_fields: false,
             last_event_id: None,
@@ -120,6 +123,11 @@ impl SseParser {
         if chunk.is_empty() {
             return Vec::new();
         }
+        let chunk = if std::mem::take(&mut self.skip_lf) {
+            chunk.strip_prefix(b"\n").unwrap_or(chunk)
+        } else {
+            chunk
+        };
         if self.buf.len() + chunk.len() > MAX_SSE_BUFFER_BYTES {
             self.buf.clear();
             self.scan = 0;
@@ -132,6 +140,7 @@ impl SseParser {
                 retry: None,
             }];
         }
+        self.skip_lf = chunk.ends_with(b"\r");
         self.buf.extend_from_slice(chunk);
         self.process()
     }
@@ -158,6 +167,9 @@ impl SseParser {
 
     fn process(&mut self) -> Vec<SseEvent> {
         if !self.bom_checked {
+            if self.buf.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(&self.buf) {
+                return Vec::new();
+            }
             self.bom_checked = true;
             if self.buf.starts_with(&UTF8_BOM) {
                 self.buf.drain(..UTF8_BOM.len());

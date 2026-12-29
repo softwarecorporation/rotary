@@ -243,7 +243,7 @@ graph TD
 | `routing` | no | ModelRouter + SmartRouter |
 | `extract` | no | extract + ranking |
 | `work-pack` | no | WorkPack markdown profiles |
-| `sse` | no | hand-rolled SseParser (benches; providers use eventsource-stream) |
+| `sse` | no | Incremental SseParser for providers and benchmarks (enabled by `providers`) |
 | `multiagent` | no | MultiAgentCoordinator (hosts use SubagentManager) |
 
 > `pi-compat` and `pi-extensions` have been **removed** — pi protocol
