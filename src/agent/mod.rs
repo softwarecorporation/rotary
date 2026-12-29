@@ -2367,14 +2367,20 @@ impl Agent {
                         }
                     }
                 }
-                if let Some(result) = self.run_quality_gate().await {
-                    let failed = !result.success && !result.skipped_unchanged;
+                if let Some(config) = self.quality_gate.clone() {
+                    let result = self.run_quality_gate(config, &ctx).await?;
+                    let failed = !result.success;
                     let output = result.output.clone();
                     self.emit(Event::GateResult(result));
                     if failed {
                         self.record_message(Message::user(format!(
                             "Quality gate failed. Fix the failure, then continue. Bounded gate output:\n{output}"
                         )));
+                        if iteration + 1 == self.max_tool_iterations {
+                            return Err(AgentError::Tool(
+                                "quality gate failed at the iteration limit".into(),
+                            ));
+                        }
                         continue;
                     }
                 }
@@ -3564,11 +3570,17 @@ impl Agent {
         });
     }
 
-    async fn run_quality_gate(&mut self) -> Option<GateResult> {
-        let config = self.quality_gate.clone()?;
+    async fn run_quality_gate(
+        &mut self,
+        config: QualityGateConfig,
+        ctx: &ToolContext,
+    ) -> Result<GateResult, AgentError> {
+        if ctx.cancellation.is_canceled() {
+            return Err(AgentError::Cancelled);
+        }
         let hash = workspace_hash(&self.workspace_root);
         if self.last_gate_workspace_hash.as_ref() == Some(&hash) {
-            return Some(GateResult {
+            return Ok(GateResult {
                 command: config.command,
                 success: true,
                 exit_code: Some(0),
@@ -3578,43 +3590,41 @@ impl Agent {
         }
         let root = self.workspace_root.clone();
         let command = config.command.clone();
-        let command_for_error = command.clone();
-        let cap = config.max_output_bytes;
-        let result = tokio::task::spawn_blocking(move || {
-            std::process::Command::new("sh")
-                .arg("-lc")
-                .arg(&command)
-                .current_dir(root)
-                .output()
-                .map(|output| {
-                    let mut combined = output.stdout;
-                    combined.extend_from_slice(&output.stderr);
-                    GateResult {
-                        command,
-                        success: output.status.success(),
-                        exit_code: output.status.code(),
-                        output: tail_bytes(&combined, cap),
-                        skipped_unchanged: false,
-                    }
-                })
-                .unwrap_or_else(|error| GateResult {
-                    command: command_for_error,
-                    success: false,
-                    exit_code: None,
-                    output: error.to_string(),
-                    skipped_unchanged: false,
-                })
+        let exec = Arc::clone(&self.exec);
+        let cancellation = ctx.cancellation.clone();
+        // Keep the wait owned until the shell, its descendants and both pipe readers settle.
+        let output = tokio::task::spawn_blocking(move || {
+            if cancellation.is_canceled() {
+                return Err("quality gate cancelled".into());
+            }
+            let child = exec.spawn_in("sh", &["-lc".into(), command], Some(&root), None)?;
+            exec.wait_until(&child.process_id, || {
+                cancellation
+                    .is_canceled()
+                    .then(|| "quality gate cancelled".into())
+            })
         })
         .await
-        .unwrap_or_else(|error| GateResult {
+        .map_err(|error| AgentError::Tool(error.to_string()))?;
+        if ctx.cancellation.is_canceled() {
+            return Err(AgentError::Cancelled);
+        }
+        let (exit_code, output) = match output {
+            Ok(result) => (result.exit_code, result.stdout + &result.stderr),
+            Err(error) if self.process_settlement_error().is_some() => {
+                return Err(AgentError::Tool(error))
+            }
+            Err(error) => (None, error),
+        };
+        let success = exit_code == Some(0);
+        self.last_gate_workspace_hash = success.then_some(hash);
+        Ok(GateResult {
             command: config.command,
-            success: false,
-            exit_code: None,
-            output: error.to_string(),
+            success,
+            exit_code,
+            output: tail_bytes(output.as_bytes(), config.max_output_bytes),
             skipped_unchanged: false,
-        });
-        self.last_gate_workspace_hash = Some(hash);
-        Some(result)
+        })
     }
 
     /// Append recalls only at the explicit cache-safe suffix. The stable base
@@ -7355,17 +7365,60 @@ mod tests {
             .any(|m| m.contains(r#""freshness":"stale""#)));
     }
 
+    #[cfg(all(unix, feature = "providers"))]
+    #[tokio::test]
+    async fn duration_budget_stops_the_quality_gate_and_its_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_provider(Arc::new(TextThenDoneProvider {
+            calls: Default::default(),
+            seen: Default::default(),
+        }));
+        agent.set_quality_gate(QualityGateConfig::new(
+            "sleep 15 >/dev/null 2>&1 & echo $! > child.pid; wait",
+        ));
+        agent.set_budget(AgentBudget {
+            max_duration_seconds: Some(1),
+            ..Default::default()
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), agent.prompt("go"))
+            .await
+            .expect("the turn waited for the gate beyond the deadline");
+        assert!(matches!(result, Err(AgentError::BudgetExceeded(_))));
+        assert!(agent.process_settlement_error().is_none());
+        let pid = std::fs::read_to_string(dir.path().join("child.pid")).unwrap();
+        let status = std::process::Command::new("/bin/ps")
+            .args(["-p", pid.trim(), "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim().starts_with('Z'),
+            "gate descendant still running: {state}"
+        );
+    }
+
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn quality_gate_failure_reaches_the_session() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let mut agent = Agent::new();
+        agent.max_tool_iterations = 2;
+        let outcomes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let results = Arc::clone(&outcomes);
+        agent.subscribe(move |event| {
+            if let Event::GateResult(gate) = event {
+                results.lock().push((gate.success, gate.skipped_unchanged));
+            }
+        });
         agent.set_quality_gate(QualityGateConfig::new("false"));
         agent.set_provider(Arc::new(TextThenDoneProvider {
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             seen: Arc::clone(&seen),
         }));
-        agent.prompt("go").await.unwrap();
+        assert!(matches!(agent.prompt("go").await, Err(AgentError::Tool(_))));
+        assert_eq!(*outcomes.lock(), [(false, false), (false, false)]);
         assert!(
             agent
                 .request_messages()

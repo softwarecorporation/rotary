@@ -327,6 +327,22 @@ impl ExecRegistry {
     }
 
     pub fn wait_timeout(&self, process_id: &str, timeout: Duration) -> Result<ExecOutput, String> {
+        let start = Instant::now();
+        self.wait_until(process_id, || {
+            (start.elapsed() >= timeout).then(|| {
+                format!(
+                    "exec wait timed out after {}s; process group stopped",
+                    timeout.as_secs()
+                )
+            })
+        })
+    }
+
+    pub(crate) fn wait_until(
+        &self,
+        process_id: &str,
+        stop_reason: impl Fn() -> Option<String>,
+    ) -> Result<ExecOutput, String> {
         let _operation = self.cleanup_operation.lock();
         let mut session = self
             .sessions
@@ -335,7 +351,7 @@ impl ExecRegistry {
             .ok_or_else(|| format!("unknown process_id {process_id}"))?;
         // Close stdin so readers like `cat`/`python` don't wait forever for EOF.
         drop(session.child.stdin.take());
-        let result = finish_session_timeout(&mut session, timeout, &self.settlement);
+        let result = finish_session_until(&mut session, stop_reason, &self.settlement);
         self.retain_if_unsettled(session, result)
     }
 
@@ -935,28 +951,36 @@ fn finish_session(session: &mut ExecSession) -> Result<ExecOutput, String> {
     collect_output(session, status.code())
 }
 
-fn finish_session_timeout(
+fn finish_session_until(
     session: &mut ExecSession,
-    timeout: Duration,
+    stop_reason: impl Fn() -> Option<String>,
     control: &ProcessSettlementControl,
 ) -> Result<ExecOutput, String> {
-    let deadline = Instant::now() + timeout;
+    #[cfg(not(unix))]
+    let _ = control;
     loop {
-        if Instant::now() >= deadline {
+        if let Some(reason) = stop_reason() {
+            #[cfg(unix)]
             session.group.try_settle(control)?;
+            #[cfg(not(unix))]
+            session.child.kill().map_err(|err| err.to_string())?;
             let mut output = finish_session(session)?;
             output.exit_code = None;
             if !output.stderr.is_empty() {
                 output.stderr.push('\n');
             }
-            output.stderr.push_str(&format!(
-                "exec wait timed out after {}s; process group stopped",
-                timeout.as_secs()
-            ));
+            output.stderr.push_str(&reason);
             return Ok(output);
         }
-        if session.group.observe(control, Duration::from_millis(500))? && readers_finished(session)
-        {
+        #[cfg(unix)]
+        let stopped = session.group.observe(control, Duration::from_millis(500))?;
+        #[cfg(not(unix))]
+        let stopped = session
+            .child
+            .try_wait()
+            .map_err(|err| err.to_string())?
+            .is_some();
+        if stopped && readers_finished(session) {
             return finish_session(session);
         }
         std::thread::sleep(Duration::from_millis(5));
