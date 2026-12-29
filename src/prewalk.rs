@@ -139,12 +139,14 @@ pub fn is_mutating_call(name: &str, args: Option<&str>) -> bool {
 fn shell_mutates(args: &str) -> bool {
     let owned = extract_command(args);
     let cmd = owned.as_deref().unwrap_or(args);
-    let cmd = cmd.trim();
+    let Some(cmd) = simple_shell_list(cmd.trim()) else {
+        return true;
+    };
     if cmd.is_empty() {
         return false;
     }
     // Mutation markers (redirects, find -delete, pipes) beat the RO whitelist.
-    if crate::permissions::has_unsupported_shell_syntax(cmd) || has_pipe_or_subshell(cmd) {
+    if crate::permissions::has_unsupported_shell_syntax(cmd) {
         return true;
     }
     crate::permissions::shell_segments(cmd)
@@ -153,72 +155,56 @@ fn shell_mutates(args: &str) -> bool {
 }
 
 fn segment_mutates(cmd: &str) -> bool {
-    if has_mutating_flags(cmd) {
-        return true;
+    if cmd.split_whitespace().next() == Some("find") {
+        return crate::permissions::shell_argv(cmd).iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        });
     }
     read_only_shell(cmd).map(|ro| !ro).unwrap_or(true)
 }
 
-fn has_mutating_flags(cmd: &str) -> bool {
-    cmd.split_whitespace()
-        .any(|tok| matches!(tok, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"))
-}
-
-fn has_pipe_or_subshell(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_single {
-            if c == b'\\' {
-                i += 2;
-                continue;
-            }
-            if c == b'\'' {
-                in_single = false;
-            }
-            i += 1;
+// Ignore a trailing comment only at an unquoted word boundary. A newline
+// after it can start another command, so keep multi-line input conservative.
+fn simple_shell_list(command: &str) -> Option<&str> {
+    let mut chars = command.char_indices().peekable();
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            chars.next()?;
+            word_start = false;
             continue;
         }
-        if in_double {
-            if c == b'\\' {
-                i += 2;
-                continue;
+        if let Some(delimiter) = quote {
+            if c == delimiter {
+                quote = None;
             }
-            if c == b'"' {
-                in_double = false;
-            }
-            i += 1;
             continue;
         }
         match c {
-            b'\\' => {
-                i += 2;
-                continue;
-            }
-            b'\'' => {
-                in_single = true;
-                i += 1;
-                continue;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-                continue;
+            '\'' | '"' => quote = Some(c),
+            '#' if word_start => {
+                return (!command[i..].contains('\n')).then(|| command[..i].trim_end());
             }
             // `||` separates commands; only a single `|` starts a pipeline.
-            b'|' if bytes.get(i + 1) == Some(&b'|') => {
-                i += 2;
-                continue;
-            }
-            b'|' | b'(' | b')' => return true,
+            '|' if chars.next_if(|&(_, next)| next == '|').is_some() => {}
+            '|' | '(' | ')' => return None,
             _ => {}
         }
-        i += 1;
+        word_start = matches!(c, ' ' | '\t' | ';' | '&' | '|');
     }
-    false
+    quote.is_none().then_some(command)
 }
 
 fn extract_command(args: &str) -> Option<String> {
@@ -232,8 +218,8 @@ fn extract_command(args: &str) -> Option<String> {
 fn read_only_shell(cmd: &str) -> Option<bool> {
     let first = cmd.split_whitespace().next().unwrap_or("");
     const RO: &[&str] = &[
-        "ls", "cat", "head", "tail", "pwd", "echo", "true", "false", "rg", "grep", "find", "wc",
-        "date", "whoami", "which", "type",
+        "ls", "cat", "head", "tail", "pwd", "echo", "true", "false", "rg", "grep", "wc", "date",
+        "whoami", "which", "type",
     ];
     if RO.contains(&first) {
         return Some(true);
@@ -336,6 +322,15 @@ mod tests {
             "true && rm file",
             "ls ; mv a b",
             "echo hi || rm file",
+            "false || find . -maxdepth 0 -fprint marker",
+            "find . -fprint0 marker",
+            "find . '-fprintf' marker %p",
+            "find . -fls marker",
+            "pwd; # inspect\ntouch marker",
+            "echo '#' ; touch marker",
+            "echo item#part ; touch marker",
+            r"echo \# ; touch marker",
+            r"echo item\ #part ; touch marker",
             r#"cat "missing\"file" || touch marker"#,
             r#"cat 'one\' || touch marker"#,
         ] {
@@ -349,6 +344,11 @@ mod tests {
         for command in [
             "true && ls",
             "false || pwd",
+            "false || find . -maxdepth 0 -print",
+            "pwd ; # inspect",
+            "pwd;# inspect | echo > marker",
+            "echo ok # note; touch marker",
+            "# inspect",
             "ls; echo ok",
             "echo 'a; rm file' && pwd",
             "echo \"a && rm file\"; pwd",
