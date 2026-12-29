@@ -473,9 +473,13 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
-    pub(super) fn new(root: &Path) -> Arc<Self> {
+    pub(super) fn for_root(root: &Path, previous: Option<&Arc<Self>>) -> Arc<Self> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        if let Some(shared) = previous.filter(|workspace| workspace.root == root) {
+            return Arc::clone(shared);
+        }
         Arc::new(Self {
-            root: root.to_owned(),
+            root,
             changes: Mutex::default(),
         })
     }
@@ -516,12 +520,8 @@ pub(super) struct Feedback {
 
 impl Feedback {
     pub(super) fn new(root: &Path, parent: Option<&Arc<Workspace>>) -> Self {
-        let workspace = match parent {
-            Some(shared) if shared.root == root => Arc::clone(shared),
-            _ => Workspace::new(root),
-        };
         Self {
-            workspace,
+            workspace: Workspace::for_root(root, parent),
             state: Mutex::default(),
         }
     }
@@ -1059,7 +1059,10 @@ mod tests {
             );
             child
         };
-        let shared = worker(root.path());
+        let mut shared = worker(&root.path().join(".rx4/.."));
+        let alias = root.path().join(".rx4/checkout");
+        std::os::unix::fs::symlink(root.path(), &alias).unwrap();
+        shared.set_workspace_root(alias);
         let separate = worker(&isolated);
         let write = [call("w", "write", json!({"path":"changed","content":"x"}))];
         let ctx = Arc::new(lead.tool_context());

@@ -1205,7 +1205,8 @@ impl Agent {
         let new_root = path.into();
         if new_root != self.workspace_root {
             if let Some(feedback) = &mut self.feedback {
-                feedback.workspace = feedback::Workspace::new(&new_root);
+                feedback.workspace =
+                    feedback::Workspace::for_root(&new_root, Some(&feedback.workspace));
             }
             self.invalidate_verification("workspace changed");
         }
