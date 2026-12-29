@@ -110,7 +110,7 @@ impl ExecRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-    #[cfg(feature = "script")]
+
     pub(crate) fn with_settlement_control(settlement: Arc<ProcessSettlementControl>) -> Self {
         Self {
             settlement,
@@ -327,6 +327,22 @@ impl ExecRegistry {
     }
 
     pub fn wait_timeout(&self, process_id: &str, timeout: Duration) -> Result<ExecOutput, String> {
+        let start = Instant::now();
+        self.wait_until(process_id, || {
+            (start.elapsed() >= timeout).then(|| {
+                format!(
+                    "exec wait timed out after {}s; process group stopped",
+                    timeout.as_secs()
+                )
+            })
+        })
+    }
+
+    pub(crate) fn wait_until(
+        &self,
+        process_id: &str,
+        stop_reason: impl Fn() -> Option<String>,
+    ) -> Result<ExecOutput, String> {
         let _operation = self.cleanup_operation.lock();
         let mut session = self
             .sessions
@@ -335,7 +351,7 @@ impl ExecRegistry {
             .ok_or_else(|| format!("unknown process_id {process_id}"))?;
         // Close stdin so readers like `cat`/`python` don't wait forever for EOF.
         drop(session.child.stdin.take());
-        let result = finish_session_timeout(&mut session, timeout, &self.settlement);
+        let result = finish_session_until(&mut session, stop_reason, &self.settlement);
         self.retain_if_unsettled(session, result)
     }
 
@@ -935,28 +951,36 @@ fn finish_session(session: &mut ExecSession) -> Result<ExecOutput, String> {
     collect_output(session, status.code())
 }
 
-fn finish_session_timeout(
+fn finish_session_until(
     session: &mut ExecSession,
-    timeout: Duration,
+    stop_reason: impl Fn() -> Option<String>,
     control: &ProcessSettlementControl,
 ) -> Result<ExecOutput, String> {
-    let deadline = Instant::now() + timeout;
+    #[cfg(not(unix))]
+    let _ = control;
     loop {
-        if Instant::now() >= deadline {
+        if let Some(reason) = stop_reason() {
+            #[cfg(unix)]
             session.group.try_settle(control)?;
+            #[cfg(not(unix))]
+            session.child.kill().map_err(|err| err.to_string())?;
             let mut output = finish_session(session)?;
             output.exit_code = None;
             if !output.stderr.is_empty() {
                 output.stderr.push('\n');
             }
-            output.stderr.push_str(&format!(
-                "exec wait timed out after {}s; process group stopped",
-                timeout.as_secs()
-            ));
+            output.stderr.push_str(&reason);
             return Ok(output);
         }
-        if session.group.observe(control, Duration::from_millis(500))? && readers_finished(session)
-        {
+        #[cfg(unix)]
+        let stopped = session.group.observe(control, Duration::from_millis(500))?;
+        #[cfg(not(unix))]
+        let stopped = session
+            .child
+            .try_wait()
+            .map_err(|err| err.to_string())?
+            .is_some();
+        if stopped && readers_finished(session) {
             return finish_session(session);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1265,6 +1289,69 @@ mod tests {
             assert!(output.exit_code.is_none());
             assert!(registry.sessions.lock().is_empty());
         }
+    }
+
+    #[cfg(all(feature = "providers", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn quality_gate_cleanup_survives_dropping_prompt_during_retry() {
+        use crate::agent::{Agent, QualityGateConfig};
+        use crate::cassette::{CassetteTurn, ReplayProvider};
+        use crate::provider::Message;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_provider(Arc::new(ReplayProvider::new(vec![CassetteTurn {
+            messages: vec![Message::user("go")],
+            response: "finished".into(),
+            tool_calls: vec![],
+        }])));
+        agent.set_quality_gate(QualityGateConfig::new(
+            "sleep 15 >/dev/null 2>&1 & echo $$ $! >> runs; exit 0",
+        ));
+        let control = agent.exec.settlement_control();
+        let first = AtomicBool::new(true);
+        control.set_inspector(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                Err("gate inspection failed".into())
+            } else {
+                Err("gate cleanup pending".into())
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut turn = Box::pin(agent.prompt("go"));
+            tokio::select! {
+                biased;
+                result = &mut turn => panic!("gate abandoned cleanup: {result:?}"),
+                _ = async {
+                    while control.error().as_deref() != Some("gate cleanup pending") {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            drop(turn);
+            assert_eq!(
+                agent.process_settlement_error().as_deref(),
+                Some("gate cleanup pending")
+            );
+            *control.inspector.lock() = None;
+            agent.retry_process_settlement();
+            while agent.process_settlement_error().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gate cleanup did not settle after dropping the prompt and retrying");
+
+        assert_eq!(control.signal_count(), 1);
+        let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1, "cleanup reran the gate");
+        let (leader, descendant) = runs.trim().split_once(' ').unwrap();
+        let leader = rustix::process::Pid::from_raw(leader.parse().unwrap()).unwrap();
+        assert_eq!(child_exited(leader), Err(rustix::io::Errno::CHILD));
+        assert_process_stopped(descendant.parse().unwrap());
     }
 
     #[cfg(all(unix, feature = "script"))]

@@ -14,6 +14,13 @@ use tokio::io::AsyncReadExt;
 #[cfg(feature = "builtin-tools")]
 use tokio::process::Command;
 
+tokio::task_local! {
+    // Tokio filesystem calls keep running on the blocking pool if their waiter is dropped.
+    pub(crate) static FILE_WRITE_STARTED: std::cell::Cell<bool>;
+    // Only a spawned builtin shell owns a process group that must be reaped.
+    pub(crate) static SHELL_RUNNING: std::cell::Cell<bool>;
+}
+
 fn hashline_display_path(ctx: &ToolContext, full: &std::path::Path, requested: &str) -> String {
     if let Ok(rel) = full.strip_prefix(&ctx.workspace_root) {
         return rel.to_string_lossy().trim_start_matches('/').to_string();
@@ -108,6 +115,7 @@ pub(super) async fn write_file(
     source: Option<&str>,
     next: &str,
 ) -> std::io::Result<()> {
+    let _ = FILE_WRITE_STARTED.try_with(|started| started.set(true));
     let tracker = reads::current();
     let write = async {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -145,8 +153,12 @@ pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         };
         if let Some(parent) = full.parent() {
             if !tokio::fs::try_exists(parent).await.unwrap_or(false) {
+                let _ = FILE_WRITE_STARTED.try_with(|started| started.set(true));
                 if let Err(e) = tokio::fs::create_dir_all(parent).await {
                     return ToolResult::err("write", format!("mkdir failed: {e}"));
+                }
+                if ctx.cancellation.is_canceled() {
+                    return ToolResult::err("write", "turn cancelled");
                 }
             }
         }
@@ -608,8 +620,10 @@ async fn run_bash_with_retry(
         #[cfg(unix)]
         cmd.process_group(0);
         let child = cmd.spawn().map_err(|e| format!("failed to execute: {e}"))?;
-        let (stdout_buf, stderr_buf, exit_code) =
-            wait_and_drain(ctx.clone(), child, timeout).await?;
+        let _ = SHELL_RUNNING.try_with(|running| running.set(true));
+        let output = wait_and_drain(ctx.clone(), child, timeout).await;
+        let _ = SHELL_RUNNING.try_with(|running| running.set(false));
+        let (stdout_buf, stderr_buf, exit_code) = output?;
         if ctx.os_sandbox.is_some() && is_sandbox_signal_flake(&stdout_buf, &stderr_buf, exit_code)
         {
             last_flake = Some(exit_code);

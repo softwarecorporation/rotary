@@ -456,6 +456,102 @@ mod tests {
         assert_eq!(output["results"][0]["content"], r#"{"input":"alpha"}"#);
     }
 
+    #[tokio::test]
+    async fn cancelled_mutations_invalidate_prior_reads_even_without_feedback() {
+        for effect in [ToolEffect::Write, ToolEffect::Process] {
+            let mut agent = Agent::new();
+            agent.set_policy(Policy::full_access());
+            let root = tempfile::tempdir().unwrap();
+            agent.set_workspace_root(root.path());
+            std::fs::write(root.path().join("value"), "before").unwrap();
+            agent.tools.register(ToolDefinition::new_boxed(
+                "value",
+                "read value",
+                "{}",
+                Box::new(|ctx, _| {
+                    Box::pin(async move {
+                        ToolResult::ok(
+                            "v",
+                            std::fs::read_to_string(ctx.workspace_root.join("value")).unwrap(),
+                        )
+                    })
+                }),
+            ));
+            let cancel = agent.cancellation_handle();
+            agent.tools.register(
+                ToolDefinition::new_boxed(
+                    "change",
+                    "change then stall",
+                    "{}",
+                    Box::new(move |ctx, _| {
+                        std::fs::write(ctx.workspace_root.join("value"), "after").unwrap();
+                        cancel.cancel();
+                        Box::pin(std::future::pending())
+                    }),
+                )
+                .with_effect(effect),
+            );
+            let read = [ToolCall {
+                id: "r".into(),
+                name: "value".into(),
+                arguments: "{}".into(),
+            }];
+            let change = [ToolCall {
+                id: "w".into(),
+                name: "change".into(),
+                arguments: "{}".into(),
+            }];
+            let ctx = Arc::new(agent.tool_context());
+            assert_eq!(
+                agent.execute_tools_sync(&read, &ctx, None).await[0].content,
+                "before"
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                agent.execute_tools_sync(&change, &ctx, None),
+            )
+            .await
+            .expect("cancellation must not wait for the custom tool");
+            assert!(result[0].is_error && result[0].content.contains("cancelled"));
+            let next = Arc::new(agent.tool_context());
+            assert_eq!(
+                agent.execute_tools_sync(&read, &next, None).await[0].content,
+                "after"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_cancellation_interrupts_a_host_registered_bash() {
+        let mut agent = Agent::new();
+        let registry = crate::agent::ToolRegistry::new();
+        register_builtin_tools(&registry);
+        let cancel = agent.cancellation_handle();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "bash",
+                "stuck host executor",
+                "{}",
+                Box::new(move |_, _| {
+                    cancel.cancel();
+                    Box::pin(std::future::pending())
+                }),
+            )
+            .with_effect(ToolEffect::Process),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let plan = pipeline_plan(
+            serde_json::json!([{ "id": "shell", "tool": "bash", "arguments": { "command": "pwd" } }]),
+            serde_json::json!([{ "step": "shell" }]),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), execute(&agent, plan))
+            .await
+            .expect("cancellation must not wait for a host executor named bash");
+        assert!(result.is_error);
+        assert_eq!(result.content, "tool pipeline cancelled");
+    }
+
     #[cfg(all(unix, feature = "builtin-tools"))]
     #[tokio::test]
     async fn pipeline_cancellation_waits_for_shell_cleanup_but_not_a_stuck_read() {
