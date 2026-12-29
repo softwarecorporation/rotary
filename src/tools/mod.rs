@@ -114,6 +114,7 @@ async fn execute_list_subagents(
                 "depth": handle.depth(),
                 "children": handle.children().len(),
                 "descendants": handle.descendant_count(),
+                "result": handle.result(),
             })
         })
         .collect::<Vec<_>>();
@@ -153,8 +154,8 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
     let tools: &[(&str, &str, &str, crate::agent::ToolExecuteFn, ToolEffect)] = &[
         (
             "read",
-            "Read a file with line numbers. offset is the start line for the plain read; ignored when hashline is true. limit is the max lines (plain) or max visible lines (hashline; head/tail are derived from limit only).",
-            r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"Start line for the plain numbered read. Ignored when hashline is true."},"limit":{"type":"integer","description":"Max lines for the plain read, or max visible lines for a hashline read."},"hashline":{"type":"boolean","description":"If true, return a tagged hashline read and record visibility for hashline_edit."}},"required":["path"]}"#,
+            "Read a file with line numbers. offset is the zero-based start line. limit is the max lines (plain) or max visible lines (hashline; head/tail are derived from limit only).",
+            r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"Zero-based start line."},"limit":{"type":"integer","description":"Max lines for the plain read, or max visible lines for a hashline read."},"hashline":{"type":"boolean","description":"If true, return a tagged hashline read and record visibility for hashline_edit."},"force":{"type":"boolean","description":"Show unchanged content again instead of a repeat-read notice."}},"required":["path"]}"#,
             fs::exec_read,
             ToolEffect::Read,
         ),
@@ -174,7 +175,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "hashline_edit",
-            "Apply a hashline PUT/CUT/MV/REM script. Requires a prior hashline read of the same path+tag; elided or unseen lines and no-ops fail closed. Sequential ops are checked against the current buffer.",
+            "Edit lines using the latest hashline read's path and tag. Use `PUT 2: replacement` for one line, `PUT 2-4: replacement` for a range, or `CUT 2-4` to delete. Sequential operations use the current buffer. Reread after edits. Unseen lines and no-ops are rejected.",
             r#"{"type":"object","properties":{"path":{"type":"string"},"tag":{"type":"string"},"script":{"type":"string"},"family":{"type":"string"}},"required":["path","tag","script"]}"#,
             fs::exec_hashline_edit,
             ToolEffect::Write,
@@ -337,7 +338,7 @@ pub fn register_spawn_agent_tool(registry: &ToolRegistry, manager: Arc<Mutex<Sub
     registry.register(
         ToolDefinition::new_boxed(
             "list_subagents",
-            "List subagents spawned by this session and their current status.",
+            "List this session's subagents, status and completed results. A null result means it is still running.",
             r#"{"type":"object","properties":{}}"#,
             Box::new(move |ctx, args| {
                 let manager = Arc::clone(&list_manager);
@@ -788,7 +789,10 @@ mod tests {
                 _: &[serde_json::Value],
                 _: Option<&str>,
             ) -> Result<crate::provider::StreamResult, crate::provider::ProviderError> {
-                Ok(Box::new(futures::stream::pending()))
+                Ok(Box::new(futures::stream::iter([
+                    Ok(crate::provider::StreamEvent::Delta("fixture child completed".into())),
+                    Ok(crate::provider::StreamEvent::Done),
+                ])))
             }
         }
         manager.lock().set_provider(Arc::new(FixtureProvider));
@@ -807,11 +811,19 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        let handle = manager.lock().get(&id).unwrap().clone();
+        handle.wait().await;
         let listed = registry
             .execute("list_subagents", &ctx, "{}")
             .await
             .unwrap();
         assert!(listed.content.contains(&id));
+        let entries: serde_json::Value = serde_json::from_str(&listed.content).unwrap();
+        assert_eq!(
+            entries[0]["result"]["output"],
+            "fixture child completed"
+        );
+        assert!(entries[0]["result"]["error"].is_null());
         let cancelled = registry
             .execute(
                 "cancel_subagent",
