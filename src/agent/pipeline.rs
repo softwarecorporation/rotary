@@ -68,6 +68,9 @@ impl Agent {
         };
 
         let deadline = Instant::now() + PIPELINE_TIMEOUT;
+        let stop = cancellation_token::CancellationTokenSource::with_parent(&ctx.cancellation);
+        let mut step_ctx = Arc::clone(ctx);
+        Arc::make_mut(&mut step_ctx).cancellation = stop.token();
         let mut completed = HashMap::<String, ToolResult>::new();
         let mut staged = self.reads.as_ref().map(|_| HashMap::new());
         let mut pending: HashSet<usize> = (0..plan.steps.len()).collect();
@@ -139,22 +142,26 @@ impl Agent {
                             )
                         }
                     };
+                    let mut steps =
+                        Box::pin(self.execute_tools_sync(&batch, &step_ctx, staged.as_mut()));
                     let results = match ctx
                         .cancellation
-                        .run(tokio::time::timeout(
-                            remaining,
-                            Box::pin(self.execute_tools_sync(&batch, ctx, staged.as_mut())),
-                        ))
+                        .run(tokio::time::timeout(remaining, &mut steps))
                         .await
                     {
                         Ok(Ok(results)) => results,
-                        Ok(Err(_)) => {
-                            return ToolResult::err(
-                                &call.id,
-                                "tool pipeline timed out after 30 seconds",
-                            )
+                        interrupted => {
+                            // Dropping the batch detaches its spawned tasks. Stop them and
+                            // let each shell reap its process group before reporting back.
+                            stop.cancel();
+                            steps.await;
+                            let reason = if interrupted.is_err() {
+                                "tool pipeline cancelled"
+                            } else {
+                                "tool pipeline timed out after 30 seconds"
+                            };
+                            return ToolResult::err(&call.id, reason);
                         }
-                        Err(_) => return ToolResult::err(&call.id, "tool pipeline cancelled"),
                     };
                     for (inner, result) in batch.iter().zip(results) {
                         let step_id = inner.id.rsplit(':').next().unwrap_or_default();
@@ -447,6 +454,181 @@ mod tests {
         assert!(!result.is_error, "{}", result.content);
         let output: Value = serde_json::from_str(&result.content).unwrap();
         assert_eq!(output["results"][0]["content"], r#"{"input":"alpha"}"#);
+    }
+
+    #[tokio::test]
+    async fn cancelled_mutations_invalidate_prior_reads_even_without_feedback() {
+        for effect in [ToolEffect::Write, ToolEffect::Process] {
+            let mut agent = Agent::new();
+            agent.set_policy(Policy::full_access());
+            let root = tempfile::tempdir().unwrap();
+            agent.set_workspace_root(root.path());
+            std::fs::write(root.path().join("value"), "before").unwrap();
+            agent.tools.register(ToolDefinition::new_boxed(
+                "value",
+                "read value",
+                "{}",
+                Box::new(|ctx, _| {
+                    Box::pin(async move {
+                        ToolResult::ok(
+                            "v",
+                            std::fs::read_to_string(ctx.workspace_root.join("value")).unwrap(),
+                        )
+                    })
+                }),
+            ));
+            let cancel = agent.cancellation_handle();
+            agent.tools.register(
+                ToolDefinition::new_boxed(
+                    "change",
+                    "change then stall",
+                    "{}",
+                    Box::new(move |ctx, _| {
+                        std::fs::write(ctx.workspace_root.join("value"), "after").unwrap();
+                        cancel.cancel();
+                        Box::pin(std::future::pending())
+                    }),
+                )
+                .with_effect(effect),
+            );
+            let read = [ToolCall {
+                id: "r".into(),
+                name: "value".into(),
+                arguments: "{}".into(),
+            }];
+            let change = [ToolCall {
+                id: "w".into(),
+                name: "change".into(),
+                arguments: "{}".into(),
+            }];
+            let ctx = Arc::new(agent.tool_context());
+            assert_eq!(
+                agent.execute_tools_sync(&read, &ctx, None).await[0].content,
+                "before"
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                agent.execute_tools_sync(&change, &ctx, None),
+            )
+            .await
+            .expect("cancellation must not wait for the custom tool");
+            assert!(result[0].is_error && result[0].content.contains("cancelled"));
+            let next = Arc::new(agent.tool_context());
+            assert_eq!(
+                agent.execute_tools_sync(&read, &next, None).await[0].content,
+                "after"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_cancellation_interrupts_a_host_registered_bash() {
+        let mut agent = Agent::new();
+        let registry = crate::agent::ToolRegistry::new();
+        register_builtin_tools(&registry);
+        let cancel = agent.cancellation_handle();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "bash",
+                "stuck host executor",
+                "{}",
+                Box::new(move |_, _| {
+                    cancel.cancel();
+                    Box::pin(std::future::pending())
+                }),
+            )
+            .with_effect(ToolEffect::Process),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let plan = pipeline_plan(
+            serde_json::json!([{ "id": "shell", "tool": "bash", "arguments": { "command": "pwd" } }]),
+            serde_json::json!([{ "step": "shell" }]),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), execute(&agent, plan))
+            .await
+            .expect("cancellation must not wait for a host executor named bash");
+        assert!(result.is_error);
+        assert_eq!(result.content, "tool pipeline cancelled");
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn pipeline_cancellation_waits_for_shell_cleanup_but_not_a_stuck_read() {
+        let mut agent = Agent::new();
+        let registry = crate::agent::ToolRegistry::new();
+        register_builtin_tools(&registry);
+        registry.register(
+            ToolDefinition::new_boxed(
+                "stuck",
+                "stuck read",
+                "{}",
+                Box::new(|_, _| Box::pin(std::future::pending())),
+            )
+            .with_effect(ToolEffect::Read),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let cancel = agent.cancellation_handle();
+        let control = agent.exec.settlement_control();
+        control.set_inspector(|_| Err("inspection pending".into()));
+        let (tx, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        control.set_bash_inspection_backoff(&[], move |_| {
+            cancel.cancel();
+            tx.send(()).unwrap();
+        });
+        let plan = pipeline_plan(
+            serde_json::json!([
+                { "id": "shell", "tool": "bash", "arguments": { "command": "pwd" } },
+                { "id": "read", "tool": "stuck", "arguments": {} }
+            ]),
+            serde_json::json!([{ "step": "shell" }]),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let pipeline = execute(&agent, plan);
+            tokio::pin!(pipeline);
+            tokio::select! {
+                biased;
+                result = &mut pipeline => panic!("pipeline ended before shell recovery: {result:?}"),
+                signal = pending.recv() => signal.unwrap(),
+            }
+            control.set_inspector(|_| Ok(true));
+            control.retry();
+            let result = pipeline.await;
+            assert!(result.is_error && result.content.contains("pipeline cancelled"));
+            assert!(control.error().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pipeline_releases_pending_shell_approval() {
+        let mut agent = Agent::new();
+        let registry = crate::agent::ToolRegistry::new();
+        register_builtin_tools(&registry);
+        agent.set_tools(registry);
+        agent.set_policy(Policy::workspace_write());
+        let (approver, mut requests) = crate::permissions::ChannelAsyncApprover::pair();
+        agent.set_async_approver(Arc::new(approver));
+        let ctx = Arc::new(agent.tool_context());
+        let call = pipeline_call(pipeline_plan(
+            serde_json::json!([{ "id": "shell", "tool": "run_command", "arguments": { "command": "pwd" } }]),
+            serde_json::json!([{ "step": "shell" }]),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let pipeline = agent.execute_tool_pipeline(&call, &ctx, None);
+            tokio::pin!(pipeline);
+            let (_, reply) = tokio::select! {
+                result = &mut pipeline => panic!("unexpected result: {result:?}"),
+                request = requests.recv() => request.unwrap(),
+            };
+            agent.cancel();
+            assert_eq!(pipeline.await.content, "tool pipeline cancelled");
+            assert!(reply.is_closed());
+        })
+        .await
+        .expect("a cancelled step must not wait for approval");
     }
 
     struct DenyInner;

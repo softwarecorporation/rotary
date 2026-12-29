@@ -73,6 +73,40 @@ async fn settled(handle: &SubagentHandle) -> SubagentResult {
 }
 
 #[tokio::test]
+async fn parent_time_budget_interrupts_pending_provider_and_settles_children() {
+    let (mut manager, started, active) = pending_manager();
+    let worker = manager
+        .spawn_background(SubagentConfig::default(), "wait", Path::new("."))
+        .unwrap();
+    entered(&started, 1).await;
+    let mut parent = Agent::new();
+    parent.set_provider(manager.provider.clone().unwrap());
+    parent.set_subagent_manager(manager.clone(), None);
+    let events = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&events);
+    parent.subscribe(move |event| {
+        if matches!(event, crate::agent::Event::BudgetExceeded { .. }) {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    parent.set_budget(AgentBudget {
+        max_duration_seconds: Some(1),
+        ..Default::default()
+    });
+    let result = tokio::time::timeout(Duration::from_secs(3), parent.prompt("wait"))
+        .await
+        .expect("parent deadline");
+    assert!(matches!(
+        result,
+        Err(crate::agent::AgentError::BudgetExceeded(_))
+    ));
+    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(started.available_permits(), 1);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(worker.status(), SubagentStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn provider_cancellation_drops_execution_before_one_terminal_event() {
     let (mut manager, started, active) = pending_manager();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -349,6 +383,35 @@ fn gated_manager() -> GateFixture {
 }
 
 #[tokio::test]
+async fn a_worker_needs_a_final_answer_before_its_step_limit() {
+    let (mut manager, _, release, _, _) = gated_manager();
+    release.add_permits(2);
+    for max_steps in [1, 2] {
+        let worker = manager
+            .spawn_background(
+                SubagentConfig {
+                    max_steps,
+                    ..SubagentConfig::default()
+                },
+                "read once and report",
+                Path::new("."),
+            )
+            .unwrap();
+        let result = settled(&worker).await;
+        assert_eq!(result.tool_calls, 1);
+        if max_steps == 1 {
+            assert_eq!(worker.status(), SubagentStatus::Failed);
+            assert!(result.error.unwrap().contains("no final response"));
+            assert!(result.output.is_empty());
+        } else {
+            assert_eq!(worker.status(), SubagentStatus::Completed);
+            assert_eq!(result.error, None);
+            assert_eq!(result.output, "completed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn two_children_receive_only_their_own_accepted_steering() {
     let (mut manager, started, release, _, requests) = gated_manager();
     let a = manager
@@ -530,6 +593,51 @@ impl Provider for ProcessProvider {
             Ok(StreamEvent::Done),
         ])))
     }
+}
+
+#[cfg(all(unix, feature = "builtin-tools"))]
+#[tokio::test]
+async fn worker_inherits_the_shell_inspection_retry_without_repeating_the_command() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let mut parent = Agent::new();
+    parent.set_workspace_root(&root);
+    parent.set_policy(Policy::full_access());
+    parent.os_sandbox = None;
+    parent
+        .exec
+        .settlement_control()
+        .set_bash_inspection_backoff(&[Duration::ZERO, Duration::from_millis(20)], |_| {
+            panic!("transient failure reported")
+        });
+    let tools = ToolRegistry::new();
+    crate::tools::register_builtin_tools(&tools);
+    let mut worker = build_child_agent(
+        Arc::new(ProcessProvider {
+            arguments: r#"{"command":"echo once >> runs"}"#.into(),
+        }),
+        Some(Arc::new(tools)),
+        Some(parent.subagent_authority()),
+        &SubagentConfig::default(),
+        &root,
+    );
+    let inspections = std::sync::atomic::AtomicUsize::new(0);
+    worker.exec.settlement_control().set_inspector(move |_| {
+        if inspections.fetch_add(1, Ordering::SeqCst) < 2 {
+            Err("temporary inspection failure".into())
+        } else {
+            Ok(true)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), worker.prompt("run once"))
+        .await
+        .expect("worker should retry the inspection without intervention")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("runs")).unwrap(),
+        "once\n"
+    );
+    assert!(worker.process_settlement_error().is_none());
 }
 
 #[cfg(all(unix, feature = "builtin-tools"))]
@@ -840,8 +948,8 @@ impl Provider for FinishAfterSpawn {
         _: Option<&str>,
     ) -> Result<StreamResult, ProviderError> {
         let event = if messages.iter().any(|m| m.content == "nested child") {
-            self.child_started.add_permits(1);
             if !self.child_tool {
+                self.child_started.add_permits(1);
                 return Ok(Box::new(futures::stream::pending()));
             }
             StreamEvent::ToolCall(ToolCall {
@@ -853,6 +961,10 @@ impl Provider for FinishAfterSpawn {
             .iter()
             .any(|m| m.role == crate::provider::Role::Tool)
         {
+            if self.child_tool {
+                // A queued read may be cancelled before dispatch. Exercise an active one.
+                entered(&self.child_started, 1).await;
+            }
             StreamEvent::Delta("parent finished".into())
         } else {
             StreamEvent::ToolCall(ToolCall {
@@ -907,15 +1019,14 @@ async fn captured_cancel_handle_remains_effective_during_descendant_drain() {
         Box::new(move |_, _| {
             let (s, r) = (Arc::clone(&s), Arc::clone(&r));
             Box::pin(async move {
-                s.add_permits(1);
+                s.add_permits(2); // parent and test
                 r.acquire().await.unwrap().forget();
                 ToolResult::ok("read", "cleaned")
             })
         }),
     ));
-    let child_started = Arc::new(Semaphore::new(0));
     manager.set_provider(Arc::new(FinishAfterSpawn {
-        child_started,
+        child_started: Arc::clone(&started),
         child_tool: true,
     }));
     let parent = manager
@@ -991,6 +1102,47 @@ async fn explicit_calling_family_is_shared_by_spawn_list_and_cancel_tools() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn worker_reports_why_it_stopped_even_after_exec_cleanup_recovers() {
+    let (mut manager, ..) = gated_manager();
+    let tools = manager.tools.as_ref().unwrap();
+    tools.register(ToolDefinition::new_boxed(
+        "read",
+        "failed process inspection",
+        "{}",
+        Box::new(|ctx, _| {
+            Box::pin(async move {
+                let first = std::sync::atomic::AtomicBool::new(true);
+                ctx.process_settlement.set_inspector(move |_| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        Err(format!("inspection failed sk-{}", "a".repeat(32)))
+                    } else {
+                        Ok(true)
+                    }
+                });
+                let registry = ctx.exec.as_ref().unwrap();
+                let process = registry
+                    .spawn("/bin/sh", &["-c".into(), "exit 0".into()])
+                    .unwrap();
+                let args = serde_json::json!({"action":"wait", "process_id":process.process_id});
+                crate::tools::exec::exec_tool(ctx, args.to_string()).await
+            })
+        }),
+    ));
+    let worker = manager
+        .spawn_background(SubagentConfig::default(), "check process", Path::new("."))
+        .unwrap();
+    let result = settled(&worker).await;
+    assert_eq!(worker.status(), SubagentStatus::Failed, "{result:?}");
+    let error = result.error.unwrap();
+    assert!(
+        error.contains("inspection failed [REDACTED:api-key]"),
+        "{error}"
+    );
+    assert!(worker.snapshot().settlement_error.is_none());
+}
+
+#[cfg(unix)]
 async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usize, use_bash: bool) {
     let mode = Arc::new(AtomicUsize::new(initial));
     let inspections = Arc::new(AtomicUsize::new(0));
@@ -1019,7 +1171,7 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
                 control.set_inspector(move |_| {
                     c.fetch_add(1, Ordering::SeqCst);
                     match m.load(Ordering::SeqCst) {
-                        0 => Err("fixture ps failed: unknown process state".into()),
+                        0 => Err(format!("fixture ps failed: sk-{}", "a".repeat(32))),
                         1 => Ok(false),
                         _ => Ok(true),
                     }
@@ -1095,6 +1247,22 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
     .expect("explicit uncertainty recorded");
     assert!(worker.result().is_none());
     assert_eq!(events.load(Ordering::SeqCst), 0);
+    let registry = ToolRegistry::new();
+    crate::tools::register_spawn_agent_tool(&registry, Arc::new(Mutex::new(manager)));
+    let ctx = Arc::new(ToolContext::new(&root));
+    let list = async || {
+        let result = registry.execute("list_subagents", &ctx, "{}").await.unwrap();
+        serde_json::from_str::<serde_json::Value>(&result.content).unwrap()
+    };
+    let pending = list().await;
+    assert_eq!(pending[0]["status"], "stopping");
+    assert!(pending[0]["result"].is_null());
+    let error = pending[0]["settlement_error"].as_str().unwrap();
+    if use_bash {
+        assert_eq!(error, "fixture ps failed: [REDACTED:api-key]");
+    } else {
+        assert!(error.contains("inspection deadline reached"), "{error}");
+    }
     let control = observed.lock().clone().unwrap();
     assert_eq!(control.signal_count(), 1);
     let count = inspections.load(Ordering::SeqCst);
@@ -1119,11 +1287,14 @@ async fn assert_unknown_process_settlement_requires_explicit_retry(initial: usiz
     assert_eq!(control.signal_count(), 1);
     mode.store(2, Ordering::SeqCst);
     worker.retry_settlement().unwrap();
-    settled(&worker).await;
+    assert_eq!(settled(&worker).await.error.as_deref(), Some("cancelled"));
     assert_eq!(worker.status(), SubagentStatus::Cancelled);
     assert_eq!(events.load(Ordering::SeqCst), 1);
     assert_eq!(control.signal_count(), 1);
     assert!(worker.snapshot().settlement_error.is_none());
+    let finished = list().await;
+    assert_eq!(finished[0]["result"]["error"], "cancelled");
+    assert!(finished[0].get("settlement_error").is_none());
 }
 
 #[cfg(unix)]

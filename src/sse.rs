@@ -58,6 +58,14 @@ impl SseEvent {
             retry: None,
         }
     }
+
+    fn invalid_utf8(error: std::str::Utf8Error) -> Self {
+        Self {
+            event: Cow::Borrowed("error"),
+            data: format!("invalid utf8: {error}"),
+            ..Self::message()
+        }
+    }
 }
 
 /// Intern a field name into a `Cow<'static, str>` when it matches a common
@@ -88,6 +96,8 @@ pub struct SseParser {
     scan: usize,
     /// Whether the BOM has been checked/stripped yet.
     bom_checked: bool,
+    /// A CR at the end of a chunk already ended its line.
+    skip_lf: bool,
     /// Accumulator for the event currently being built.
     current: SseEvent,
     /// Whether `current` has received any non-comment field yet.
@@ -102,6 +112,7 @@ impl Default for SseParser {
             buf: Vec::new(),
             scan: 0,
             bom_checked: false,
+            skip_lf: false,
             current: SseEvent::message(),
             has_fields: false,
             last_event_id: None,
@@ -120,6 +131,11 @@ impl SseParser {
         if chunk.is_empty() {
             return Vec::new();
         }
+        let chunk = if std::mem::take(&mut self.skip_lf) {
+            chunk.strip_prefix(b"\n").unwrap_or(chunk)
+        } else {
+            chunk
+        };
         if self.buf.len() + chunk.len() > MAX_SSE_BUFFER_BYTES {
             self.buf.clear();
             self.scan = 0;
@@ -132,8 +148,17 @@ impl SseParser {
                 retry: None,
             }];
         }
+        self.skip_lf = chunk.ends_with(b"\r");
         self.buf.extend_from_slice(chunk);
         self.process()
+    }
+
+    /// Validate the last line without dispatching an unterminated event.
+    #[cfg(feature = "providers")]
+    pub(crate) fn eof_error(&self) -> Option<SseEvent> {
+        std::str::from_utf8(&self.buf[self.scan..])
+            .err()
+            .map(SseEvent::invalid_utf8)
     }
 
     /// Flush any buffered partial event as a final event, if it had data.
@@ -158,6 +183,9 @@ impl SseParser {
 
     fn process(&mut self) -> Vec<SseEvent> {
         if !self.bom_checked {
+            if self.buf.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(&self.buf) {
+                return Vec::new();
+            }
             self.bom_checked = true;
             if self.buf.starts_with(&UTF8_BOM) {
                 self.buf.drain(..UTF8_BOM.len());
@@ -179,12 +207,7 @@ impl SseParser {
                 let line = match std::str::from_utf8(line_bytes) {
                     Ok(s) => s.to_string(),
                     Err(e) => {
-                        events.push(SseEvent {
-                            event: Cow::Borrowed("error"),
-                            data: format!("invalid utf8: {e}"),
-                            id: None,
-                            retry: None,
-                        });
+                        events.push(SseEvent::invalid_utf8(e));
                         self.buf.clear();
                         self.scan = 0;
                         self.has_fields = false;

@@ -106,17 +106,7 @@ async fn execute_list_subagents(
     let subagents = manager
         .list()
         .into_iter()
-        .map(|handle| {
-            serde_json::json!({
-                "id": handle.id(),
-                "name": handle.name(),
-                "status": handle.status(),
-                "depth": handle.depth(),
-                "children": handle.children().len(),
-                "descendants": handle.descendant_count(),
-                "result": handle.result(),
-            })
-        })
+        .map(|handle| handle.list_entry())
         .collect::<Vec<_>>();
     ToolResult::ok(
         "list_subagents",
@@ -168,7 +158,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "edit",
-            "Perform a string replacement in a file. old_string must be unique.",
+            "Replace one unique old_string in a file. Send independent replacements as separate edit calls in one response, even for the same file. Wait for results before making dependent edits.",
             r#"{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}"#,
             fs::exec_edit,
             ToolEffect::Write,
@@ -182,7 +172,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "bash",
-            "Execute a shell command and return stdout/stderr. Optional timeout in seconds. SECURITY WARNING: Allows arbitrary command execution; do not use with unsanitized external input.",
+            "Execute a shell command and return stdout/stderr. Optional timeout in seconds. Run tests and builds as standalone commands. Piping to head or tail can hide failures. For repository searches, use the built-in grep and find tools unless you know rg is installed. SECURITY WARNING: Allows arbitrary command execution; do not use with unsanitized external input.",
             r#"{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}"#,
             fs::exec_bash,
             ToolEffect::Process,
@@ -273,7 +263,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "exec",
-            "Unified process control. Actions: spawn, stdin, wait, kill. stdout/stderr are drained. wait closes stdin and times out after `timeout` seconds (default 120, max 600).",
+            "Spawn a program, write to stdin, wait for output, or kill it by process_id. wait closes stdin and kills the process group when `timeout` expires (seconds, default 120, max 600). Allow time for the command to finish. Do not poll with short waits.",
             r#"{"type":"object","properties":{"action":{"type":"string","enum":["spawn","stdin","wait","kill"]},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"process_id":{"type":"string"},"data":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600}},"required":["action"]}"#,
             exec::exec_tool,
             ToolEffect::Process,
@@ -338,7 +328,7 @@ pub fn register_spawn_agent_tool(registry: &ToolRegistry, manager: Arc<Mutex<Sub
     registry.register(
         ToolDefinition::new_boxed(
             "list_subagents",
-            "List this session's subagents, status and completed results. A null result means it is still running.",
+            "List subagent status and completed results. A stopping worker with settlement_error is waiting for process cleanup. Cost estimates exclude descendants and report zero when prices are unknown.",
             r#"{"type":"object","properties":{}}"#,
             Box::new(move |ctx, args| {
                 let manager = Arc::clone(&list_manager);
@@ -350,7 +340,7 @@ pub fn register_spawn_agent_tool(registry: &ToolRegistry, manager: Arc<Mutex<Sub
     registry.register(
         ToolDefinition::new_boxed(
             "cancel_subagent",
-            "Cancel a subagent by id.",
+            "Request cancellation of a subagent and its descendants. For workers with settlement_error this also requests a cleanup retry. Check list_subagents for completion.",
             r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
             Box::new(move |ctx, args| {
                 let manager = Arc::clone(&manager);
@@ -549,14 +539,70 @@ mod tests {
             r#"{"path":"needle.rs","content":"fn find_me() {}\nfn other() {}\n"}"#.to_string(),
         )
         .await;
+        std::fs::write(tmp.path().join("sibling.rs"), "fn find_me_too() {}\n").unwrap();
 
         let grep = fs::exec_grep(ctx.clone(), r#"{"pattern":"find_me"}"#.to_string()).await;
         assert!(!grep.is_error, "{}", grep.content);
-        assert!(grep.content.contains("find_me"), "{}", grep.content);
+        assert!(grep.content.contains("find_me()"), "{}", grep.content);
+        assert!(grep.content.contains("find_me_too()"), "{}", grep.content);
+
+        let file = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"find_me","path":"needle.rs","context":1}"#.to_string(),
+        )
+        .await;
+        assert!(!file.is_error, "{}", file.content);
+        assert!(file.content.contains("find_me()"), "{}", file.content);
+        assert!(file.content.contains("other()"), "{}", file.content);
+        assert!(!file.content.contains("sibling.rs"), "{}", file.content);
+
+        let miss = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"find_me_.*","path":"needle.rs"}"#.to_string(),
+        )
+        .await;
+        assert!(!miss.is_error, "{}", miss.content);
+        assert_eq!(miss.content, "(no matches)");
+
+        let missing = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"find_me","path":"absent.rs"}"#.to_string(),
+        )
+        .await;
+        assert!(missing.is_error && missing.content.contains("absent.rs"));
 
         let find = fs::exec_find(ctx, r#"{"pattern":"needle.rs"}"#.to_string()).await;
         assert!(!find.is_error, "{}", find.content);
         assert!(find.content.contains("needle.rs"), "{}", find.content);
+    }
+
+    #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
+    #[tokio::test]
+    async fn directory_search_distinguishes_a_miss_from_an_incomplete_scan() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(tmp.path().join("target")).unwrap();
+        std::fs::write(tmp.path().join("target/absent.rs"), "absent.rs").unwrap();
+        for i in 0..2_000 {
+            std::fs::File::create(src.join(i.to_string())).unwrap();
+        }
+        let args = r#"{"pattern":"absent.rs"}"#;
+        let found = fs::exec_find(ctx.clone(), args.into()).await;
+        let matched = fs::exec_grep(ctx.clone(), args.into()).await;
+        assert_eq!(found.content, "(no files found)");
+        assert_eq!(matched.content, "(no matches)");
+
+        std::fs::File::create(src.join("one-more")).unwrap();
+        for result in [
+            fs::exec_find(ctx.clone(), args.into()).await,
+            fs::exec_grep(ctx, args.into()).await,
+        ] {
+            assert!(!result.is_error);
+            assert!(result.content.contains("partial"), "{}", result.content);
+            assert!(result.content.contains("path"), "{}", result.content);
+        }
     }
 
     #[tokio::test]
@@ -642,6 +688,269 @@ mod tests {
         let result = fs::exec_bash(ctx, r#"{"command":"sleep 2","timeout":1}"#.to_string()).await;
         assert!(result.is_error);
         assert!(result.content.contains("timed out"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn redirected_bash_survives_inspector_unavailability_while_running() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let done = tmp.path().join("done");
+        ctx.process_settlement.set_inspector(move |_| {
+            if done.exists() {
+                Ok(true)
+            } else {
+                Err("process inspection command timed out".into())
+            }
+        });
+        let args = r#"{"command":"exec >/dev/null 2>&1; sleep 0.2; touch done; exit 23"}"#;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fs::exec_bash(ctx, args.into()),
+        )
+        .await
+        .expect("the live shell did not need an explicit cleanup retry");
+        assert_eq!(result.content.trim(), "(exit code: 23)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_inspection_retry_is_local_to_each_command() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let attempts = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let observed = attempts.clone();
+        control.set_inspector(move |pid| {
+            let mut counts = observed.lock();
+            let count = counts.entry(pid).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                Err("transient inspection failure".into())
+            } else {
+                Ok(true)
+            }
+        });
+        control.set_bash_inspection_retry_handler(|_| panic!("transient failure reported"));
+        let run = || fs::exec_bash(ctx.clone(), r#"{"command":"echo x >> runs"}"#.into());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(!run().await.is_error);
+            assert!(!run().await.is_error);
+            let (a, b) = tokio::join!(run(), run());
+            assert!(!a.is_error && !b.is_error);
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.lock().len(), 4);
+        assert!(attempts.lock().values().all(|&n| n == 2));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("runs")).unwrap(),
+            "x\nx\nx\nx\n"
+        );
+        assert_eq!(control.signal_count(), 0);
+        assert!(control.error().is_none());
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn bash_reinspection_preserves_timeout_output_without_repeating_the_signal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let failures = AtomicUsize::new(0);
+        control.set_inspector(move |_| {
+            if failures.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err("inspector busy".into())
+            } else {
+                Ok(true)
+            }
+        });
+        control.set_bash_inspection_backoff(&[Duration::ZERO, Duration::from_millis(20)], |_| {
+            panic!("gave up before recovery")
+        });
+        let args = r#"{"command":"echo once >> runs; printf started; sleep 10","timeout":1}"#;
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            fs::exec_bash(ctx.clone(), args.into()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error && result.content.contains("timed out"));
+        assert!(result.content.contains("started"));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("runs")).unwrap(),
+            "once\n"
+        );
+        assert_eq!(control.signal_count(), 1);
+        assert!(control.error().is_none());
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn bash_inspection_backoff_does_not_delay_cancellation_or_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        for cancel in [true, false] {
+            let source = cancellation_token::CancellationTokenSource::new();
+            let mut ctx = ToolContext::new(".");
+            ctx.cancellation = source.token();
+            let first = AtomicBool::new(true);
+            ctx.process_settlement.set_inspector(move |_| {
+                if !first.swap(false, Ordering::SeqCst) {
+                    return Ok(true);
+                }
+                if cancel {
+                    source.cancel();
+                }
+                Err("inspector busy".into())
+            });
+            ctx.process_settlement
+                .set_bash_inspection_backoff(&[Duration::from_secs(30)], |_| panic!());
+            let args = r#"{"command":"exit 0","timeout":1}"#;
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                fs::exec_bash(Arc::new(ctx), args.into()),
+            )
+            .await
+            .unwrap();
+            let reason = if cancel { "cancelled" } else { "timed out" };
+            assert!(result.is_error && result.content.contains(reason));
+        }
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn bash_sibling_success_preserves_pending_explicit_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let first = AtomicBool::new(true);
+        control.set_inspector(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                Err("inspection pending".into())
+            } else {
+                Ok(true)
+            }
+        });
+        let run = || fs::exec_bash(ctx.clone(), r#"{"command":"echo ok"}"#.into());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let waiting = tokio::spawn(run());
+            while control.error().is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!run().await.is_error);
+            assert_eq!(control.error().as_deref(), Some("inspection pending"));
+            control.retry();
+            assert!(!waiting.await.unwrap().is_error);
+            assert!(control.error().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(all(unix, feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn duplicate_retry_cannot_release_a_later_shell() {
+        use std::time::Duration;
+        let ctx = Arc::new(ToolContext::new("."));
+        let control = &ctx.process_settlement;
+        let seen = Mutex::new(std::collections::HashSet::new());
+        control.set_inspector(move |pid| {
+            if seen.lock().insert(pid) {
+                Err("inspection pending".into())
+            } else {
+                Ok(true)
+            }
+        });
+        let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        control.set_bash_inspection_backoff(&[], move |error| tx.send(error).unwrap());
+        let run = || tokio::spawn(fs::exec_bash(ctx.clone(), r#"{"command":"exit 0"}"#.into()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = run();
+            reports.recv().await.unwrap();
+            control.retry();
+            control.retry();
+            assert!(!first.await.unwrap().is_error);
+
+            let mut second = run();
+            reports.recv().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut second)
+                    .await
+                    .is_err(),
+                "second shell recovered without its own retry"
+            );
+            control.retry();
+            assert!(!second.await.unwrap().is_error);
+            assert!(control.error().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_persistent_failures_report_once_and_keep_each_group_until_recovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let control = &ctx.process_settlement;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let ready = recovered.clone();
+        let (tx, mut inspected) = tokio::sync::mpsc::unbounded_channel();
+        control.set_inspector(move |pid| {
+            let settled = ready.load(Ordering::SeqCst);
+            tx.send(pid).unwrap();
+            if settled {
+                Ok(true)
+            } else {
+                Err(format!("failed sk-{}", "a".repeat(32)))
+            }
+        });
+        let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        control.set_bash_inspection_retry_handler(move |error| tx.send(error).unwrap());
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            tasks.spawn(fs::exec_bash(
+                ctx.clone(),
+                r#"{"command":"echo x >> runs; sleep 10 | cat","timeout":1}"#.into(),
+            ));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            for _ in 0..2 {
+                assert_eq!(reports.recv().await.unwrap(), "failed [REDACTED:api-key]");
+            }
+            let mut counts = std::collections::HashMap::new();
+            for _ in 0..4 {
+                *counts.entry(inspected.recv().await.unwrap()).or_insert(0) += 1;
+            }
+            assert_eq!(counts.len(), 2);
+            assert!(counts.values().all(|&n| n == 2));
+            assert!(tasks.try_join_next().is_none());
+            control.retry();
+            inspected.recv().await.unwrap();
+            recovered.store(true, Ordering::SeqCst);
+            for _ in 0..2 {
+                assert!(control.error().is_some());
+                control.retry();
+                let result = tasks.join_next().await.unwrap().unwrap();
+                assert_eq!(result.content, "command timed out after 1s");
+            }
+        })
+        .await
+        .unwrap();
+        assert!(reports.try_recv().is_err());
+        assert!(control.error().is_none());
+        assert_eq!(control.signal_count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("runs")).unwrap(),
+            "x\nx\n"
+        );
     }
 
     #[tokio::test]

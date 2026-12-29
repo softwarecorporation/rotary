@@ -1,5 +1,5 @@
 //! Provider abstraction with async streaming (pi_agent_rust pattern).
-//! Real SSE streaming via reqwest + eventsource-stream.
+//! Real SSE streaming via reqwest and the incremental SSE parser.
 
 use crate::agent::ToolCall;
 use async_trait::async_trait;
@@ -402,23 +402,35 @@ impl Provider for OpenAIProvider {
             return Err(ProviderError::Api(format!("{status}: {text}")));
         };
 
-        let byte_stream = response.bytes_stream();
-        let sse_stream = eventsource_stream::Eventsource::eventsource(byte_stream);
-        Ok(provider_events(sse_stream, self.provider_id.clone()))
+        Ok(provider_events(
+            response.bytes_stream(),
+            self.provider_id.clone(),
+        ))
     }
 }
 
 #[cfg(feature = "providers")]
-fn provider_events<E: std::fmt::Display + Send + 'static>(
-    sse_stream: impl futures::Stream<Item = Result<eventsource_stream::Event, E>>
-        + Send
-        + Unpin
-        + 'static,
+fn provider_events<B: AsRef<[u8]> + Send + 'static, E: std::fmt::Display + Send + 'static>(
+    bytes: impl futures::Stream<Item = Result<B, E>> + Send + Unpin + 'static,
     provider_id: String,
 ) -> StreamResult {
-    use futures::{stream, StreamExt};
+    use futures::{stream, StreamExt, TryStreamExt};
     use tokio::time::{timeout_at, Instant};
 
+    // Only dispatch complete events. Flushing a partial frame at EOF could turn
+    // a truncated response into a successful completion.
+    let mut parser = crate::sse::SseParser::new();
+    let sse_stream = bytes
+        .map_ok(Some)
+        .chain(stream::iter([Ok(None)]))
+        .map_ok(move |chunk| {
+            let events = match chunk {
+                Some(chunk) => parser.feed(chunk.as_ref()),
+                None => parser.eof_error().into_iter().collect(),
+            };
+            stream::iter(events.into_iter().map(Ok::<_, E>))
+        })
+        .try_flatten();
     let initial = Some((sse_stream, provider_id, StreamState::default()));
     let mapped = stream::unfold(initial, |next| async move {
         let (mut sse, provider_id, mut state) = next?;
@@ -453,6 +465,16 @@ fn provider_events<E: std::fmt::Display + Send + 'static>(
             Ok(event) if event.data == "[DONE]" => events.push(Ok(StreamEvent::Done)),
             Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
                 Ok(json) => events = parse_sse_events(&json, &provider_id, &mut state),
+                Err(_) if event.event == "error" => {
+                    let data = event.data;
+                    let end = crate::tools::spill::char_boundary_at(&data, 1024);
+                    let message = if end < data.len() {
+                        format!("{}… ({} bytes)", &data[..end], data.len())
+                    } else {
+                        data
+                    };
+                    events.push(Err(ProviderError::Stream(message)))
+                }
                 Err(e) => debug!("sse parse error: {e}"),
             },
             Err(e) => events.push(Err(ProviderError::Stream(e.to_string()))),
@@ -824,20 +846,19 @@ fn parse_anthropic_event(
     }
 }
 
-#[cfg(feature = "providers")]
-fn parse_token_usage(value: &serde_json::Value) -> Option<crate::cost::TokenUsage> {
+pub(crate) fn parse_token_usage(value: &serde_json::Value) -> Option<crate::cost::TokenUsage> {
     let number = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let detail = |key: &str| {
+        value["prompt_tokens_details"][key]
+            .as_u64()
+            .or_else(|| value["input_tokens_details"][key].as_u64())
+            .unwrap_or(0) as usize
+    };
     let usage = crate::cost::TokenUsage {
         input_tokens: number("input_tokens").max(number("prompt_tokens")),
         output_tokens: number("output_tokens").max(number("completion_tokens")),
-        cache_read_tokens: number("cache_read_input_tokens").max(
-            value
-                .get("prompt_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-        ),
-        cache_write_tokens: number("cache_creation_input_tokens"),
+        cache_read_tokens: number("cache_read_input_tokens").max(detail("cached_tokens")),
+        cache_write_tokens: number("cache_creation_input_tokens").max(detail("cache_write_tokens")),
     };
     (usage.input_tokens > 0
         || usage.output_tokens > 0
@@ -1006,8 +1027,81 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn provider_accepts_a_bom_and_multiline_event_split_at_any_byte() {
+        use futures::{stream, StreamExt};
+
+        let body = "\u{feff}data: {\"choices\":[\r\ndata: {\"delta\":{\"content\":\"café\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n".as_bytes();
+        for at in 0..=body.len() {
+            let (left, right) = body.split_at(at);
+            let bytes = stream::iter([left, right].map(Ok::<_, std::io::Error>));
+            let mut events = provider_events(bytes, "openai".into());
+            assert!(
+                matches!(events.next().await, Some(Ok(StreamEvent::Delta(text))) if text == "café"),
+                "split at {at}"
+            );
+            assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn provider_reports_invalid_utf8_and_discards_unterminated_done() {
+        use futures::{stream, StreamExt};
+
+        for input in [
+            &b"data: \xff\n\ndata: [DONE]\n\n"[..],
+            &b"data: [DONE]\n"[..],
+        ] {
+            let bytes = stream::iter([Ok::<_, std::io::Error>(input)]);
+            let mut events = provider_events(bytes, "openai".into());
+            assert!(matches!(
+                events.next().await,
+                Some(Err(ProviderError::Stream(_)))
+            ));
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn invalid_utf8_at_eof_does_not_complete_a_partial_anthropic_response() {
+        use futures::{stream, StreamExt};
+
+        let text = b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+        for tail in [&b"data: \xff"[..], &b"data: \xe2\x82"[..]] {
+            let bytes = stream::iter([&text[..], tail].map(Ok::<_, std::io::Error>));
+            let mut events = provider_events(bytes, "anthropic".into());
+            assert!(
+                matches!(events.next().await, Some(Ok(StreamEvent::Delta(s))) if s == "partial")
+            );
+            assert!(
+                matches!(events.next().await, Some(Err(ProviderError::Stream(e))) if e.contains("utf8"))
+            );
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn raw_stream_errors_keep_a_bounded_utf8_prefix_and_original_size() {
+        use futures::{stream, StreamExt};
+
+        let data = "界".repeat(2000);
+        let body = format!("event: error\ndata: {data}\n\n");
+        let bytes = stream::iter([Ok::<_, std::io::Error>(body)]);
+        let mut events = provider_events(bytes, "anthropic".into());
+        let Some(Err(ProviderError::Stream(error))) = events.next().await else {
+            panic!("expected a stream error");
+        };
+        assert!(error.starts_with('界') && error.len() < 1100);
+        assert!(error.contains("6000 bytes"));
+        assert!(events.next().await.is_none());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn openai_partial_text_does_not_complete_on_truncation_or_eof() {
-        use eventsource_stream::Eventsource;
         use futures::StreamExt;
 
         for reason in ["length", "content_filter", ""] {
@@ -1017,7 +1111,7 @@ mod tests {
                 let end = serde_json::json!({"choices":[{"finish_reason":reason}]});
                 body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
             }
-            let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
+            let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]);
             let mut events = provider_events(sse, "openai".into());
             assert!(matches!(
                 events.next().await,
@@ -1034,7 +1128,6 @@ mod tests {
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn incomplete_response_delivers_usage_once_before_error() {
-        use eventsource_stream::Eventsource;
         use futures::StreamExt;
 
         let usage = serde_json::json!({"prompt_tokens":321,"completion_tokens":17});
@@ -1045,7 +1138,7 @@ mod tests {
                 });
                 let trailer = serde_json::json!({"choices":[],"usage":usage});
                 let body = format!("data: {end}\n\ndata: {trailer}\n\ndata: [DONE]\n\n");
-                let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
+                let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]);
                 let mut events = provider_events(sse, provider.into());
                 let Some(Ok(StreamEvent::Usage(tokens))) = events.next().await else {
                     panic!("missing usage before {reason} error (inline={inline})");
@@ -1063,7 +1156,6 @@ mod tests {
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn openai_stop_delivers_usage_before_done() {
-        use eventsource_stream::Eventsource;
         use futures::StreamExt;
 
         let chunks = [
@@ -1071,7 +1163,7 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2860,\"completion_tokens\":1}}\n\n",
             "data: [DONE]\n\n",
         ];
-        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>));
         let mut events = provider_events(sse, "openai".into());
         assert!(
             matches!(events.next().await, Some(Ok(StreamEvent::Delta(text))) if text == "pong")
@@ -1086,15 +1178,12 @@ mod tests {
     #[cfg(feature = "providers")]
     #[tokio::test(start_paused = true)]
     async fn only_openai_waits_for_missing_usage_and_wait_is_bounded() {
-        use eventsource_stream::Eventsource;
         use futures::{stream, StreamExt};
         use tokio::time::{timeout, Duration, Instant};
 
         for provider in ["custom", "openai"] {
             let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
-            let sse = stream::iter([Ok::<_, std::io::Error>(stop)])
-                .chain(stream::pending())
-                .eventsource();
+            let sse = stream::iter([Ok::<_, std::io::Error>(stop)]).chain(stream::pending());
             let mut events = provider_events(sse, provider.into());
             let start = Instant::now();
             let event = timeout(Duration::from_secs(2), events.next())
@@ -1108,7 +1197,6 @@ mod tests {
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn openai_tool_call_precedes_usage_trailer() {
-        use eventsource_stream::Eventsource;
         use futures::StreamExt;
 
         let chunks = [
@@ -1116,7 +1204,7 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42}}\n\n",
             "data: [DONE]\n\n",
         ];
-        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>));
         let mut events = provider_events(sse, "openai".into());
         assert!(
             matches!(events.next().await, Some(Ok(StreamEvent::ToolCall(call))) if call.id == "call_1" && call.name == "ls" && call.arguments == "{}")
@@ -1138,7 +1226,7 @@ mod tests {
                 "usage": {
                     "prompt_tokens": 1000,
                     "completion_tokens": 200,
-                    "prompt_tokens_details": {"cached_tokens": 800}
+                    "prompt_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 150}
                 }
             }),
             "openai",
@@ -1150,7 +1238,7 @@ mod tests {
                 input_tokens: 1000,
                 output_tokens: 200,
                 cache_read_tokens: 800,
-                ..
+                cache_write_tokens: 150,
             })
         ));
     }

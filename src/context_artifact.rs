@@ -2,6 +2,7 @@
 
 use crate::agent::{ToolContext, ToolFuture, ToolResult};
 use crate::session::{ContextArtifact, ContextArtifactKind, Session};
+use crate::tools::spill::char_boundary_at;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
@@ -36,8 +37,12 @@ impl ContextArtifactStore {
         let session_id = self.session.read().id.clone();
         crate::tools::common::validate_identifier(&session_id)?;
         let dir = self.artifact_dir(&session_id)?;
-        fs::create_dir_all(&dir).map_err(|error| format!("create artifact directory: {error}"))?;
-        self.ensure_dir_within_workspace(&dir)?;
+        crate::tools::common::create_runtime_dir(
+            &self.workspace_root,
+            &dir,
+            "ctxa-????????-????-????-????-????????????.txt",
+        )
+        .map_err(|error| format!("create artifact directory: {error}"))?;
 
         let reference = format!("ctxa-{}", uuid::Uuid::new_v4());
         let path = dir.join(format!("{reference}.txt"));
@@ -199,47 +204,46 @@ fn retrieve(
         ),
         max_bytes,
     );
-    let mut omitted = false;
     let mut matched = false;
-    for (index, line) in content.lines().enumerate() {
+    let mut continuation = None;
+    for (index, line) in content.lines().take(end_line).enumerate() {
         let line_number = index + 1;
-        if line_number < start_line || line_number > end_line {
+        if line_number < start_line {
             continue;
         }
         if query.as_ref().is_some_and(|query| !line.contains(query)) {
             continue;
         }
+        // Only offer a next page after at least one complete match fits.
+        if matched {
+            let hint = format!("…[output truncated; start_line {line_number}]");
+            if output.len() + hint.len() <= max_bytes {
+                continuation = Some((output.len(), hint));
+            }
+        }
         matched = true;
         if !append_bounded(&mut output, &format!("{line_number}: {line}\n"), max_bytes) {
-            omitted = true;
+            const NOTICE: &str = "\n…[output truncated]";
+            if let Some((end, hint)) = continuation {
+                output.truncate(end);
+                output.push_str(&hint);
+            } else if let Some(keep) = max_bytes.checked_sub(NOTICE.len()) {
+                output.truncate(char_boundary_at(&output, keep));
+                output.push_str(NOTICE);
+            }
             break;
         }
     }
     if !matched {
         append_bounded(&mut output, "no matching lines\n", max_bytes);
     }
-    if omitted {
-        append_bounded(
-            &mut output,
-            "…[output truncated; narrow the line range or search query]\n",
-            max_bytes,
-        );
-    }
     Ok(output)
 }
 
 fn append_bounded(output: &mut String, text: &str, max_bytes: usize) -> bool {
     let remaining = max_bytes.saturating_sub(output.len());
-    if text.len() <= remaining {
-        output.push_str(text);
-        return true;
-    }
-    let mut end = remaining;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    output.push_str(&text[..end]);
-    false
+    output.push_str(&text[..char_boundary_at(text, remaining)]);
+    text.len() <= remaining
 }
 
 fn artifact_kind_name(kind: ContextArtifactKind) -> &'static str {
@@ -271,6 +275,51 @@ mod tests {
     }
 
     #[test]
+    fn spilled_context_stays_out_of_git_add() {
+        let (dir, _session, store, _ctx) = fixture();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        git(&["init"]);
+        let runtime = store.artifact_dir("session-a").unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("README.md"), "").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| store.store(ContextArtifactKind::Spill, "payload").unwrap());
+            }
+        });
+        fs::write(dir.path().join("source.rs"), "").unwrap();
+        git(&["add", "-A"]);
+        assert_eq!(
+            git(&["ls-files"]),
+            b".rx4/artifacts/session-a/README.md\nsource.rs\n"
+        );
+    }
+
+    #[test]
+    fn spill_preserves_conflicting_project_ignore_rules() {
+        let (_dir, _session, store, _ctx) = fixture();
+        let runtime = store.artifact_dir("session-a").unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        for rules in ["", "*.log\n"] {
+            fs::write(runtime.join(".gitignore"), rules).unwrap();
+            assert!(store.store(ContextArtifactKind::Spill, "payload").is_err());
+            assert_eq!(
+                fs::read_to_string(runtime.join(".gitignore")).unwrap(),
+                rules
+            );
+            assert_eq!(fs::read_dir(&runtime).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn retrieves_only_requested_lines_and_honors_output_bound() {
         let (_dir, _session, store, ctx) = fixture();
         let artifact = store
@@ -295,6 +344,66 @@ mod tests {
         assert!(output.contains("4: four needle"));
         assert!(!output.contains("1: one"));
         assert!(output.len() <= 256);
+    }
+
+    #[test]
+    fn truncated_retrieval_keeps_a_notice_inside_the_byte_limit() {
+        let (_dir, _session, store, ctx) = fixture();
+        let artifact = store
+            .store(ContextArtifactKind::Spill, &"資料🌍\n".repeat(100))
+            .unwrap();
+        for limit in [1, 191, 192, 193, 194] {
+            let output = retrieve(
+                &store,
+                &ctx,
+                RetrieveArgs {
+                    reference: artifact.reference.clone(),
+                    start_line: Some(12),
+                    end_line: None,
+                    query: None,
+                    max_bytes: Some(limit),
+                },
+            )
+            .unwrap();
+            assert!(output.len() <= limit);
+            if limit > 1 {
+                assert!(output.contains("12: 資料🌍"));
+                assert!(output.contains("truncated"), "{output}");
+                let next = 12 + output.matches(": 資料🌍\n").count();
+                assert!(output.contains(&format!("start_line {next}]")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_retrieval_resumes_at_the_first_omitted_match_without_looping() {
+        let (_dir, _session, store, ctx) = fixture();
+        let content = format!("skip\nneedle\nskip\nskip\nneedle {}\n", "x".repeat(100));
+        let artifact = store.store(ContextArtifactKind::Spill, &content).unwrap();
+        let page = |start_line, max_bytes| {
+            retrieve(
+                &store,
+                &ctx,
+                RetrieveArgs {
+                    reference: artifact.reference.clone(),
+                    start_line: Some(start_line),
+                    end_line: None,
+                    query: Some("needle".into()),
+                    max_bytes: Some(max_bytes),
+                },
+            )
+            .unwrap()
+        };
+        let first = page(1, 145);
+        assert!(first.contains("2: needle\n"));
+        assert!(first.ends_with("start_line 5]"));
+        let short = page(5, 145);
+        assert!(short.contains("truncated"));
+        assert!(!short.contains("start_line"));
+        let last = page(5, 256);
+        assert!(last.contains("5: needle "));
+        assert!(!last.contains("truncated"));
+        assert_eq!(page(5, last.len()), last);
     }
 
     #[test]

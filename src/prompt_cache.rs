@@ -283,40 +283,16 @@ impl CacheStatsTracker {
     }
 
     /// Record cache token usage from an API response `usage` object.
-    ///
-    /// Supports both Anthropic (`cache_read_input_tokens` /
-    /// `cache_creation_input_tokens`) and OpenAI
-    /// (`prompt_tokens_details.cached_tokens`) field layouts.
     pub fn record(&mut self, usage: &serde_json::Value) {
-        self.call_count += 1;
-
-        let input_tokens = usage
-            .get("input_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| usage.get("prompt_tokens").and_then(|v| v.as_u64()))
-            .unwrap_or(0) as usize;
-        self.total_input_tokens += input_tokens;
-
-        let cache_read = usage
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                usage
-                    .get("prompt_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
-            })
-            .unwrap_or(0) as usize;
-        self.total_cache_read_tokens += cache_read;
-
-        let cache_write = usage
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        self.total_cache_write_tokens += cache_write;
+        let tokens = crate::provider::parse_token_usage(usage).unwrap_or_default();
+        if usage.get("prompt_tokens").is_some() || usage["input_tokens_details"].is_object() {
+            self.record_tokens(tokens);
+        } else {
+            self.record_tokens(tokens.add_cache_to_input());
+        }
     }
 
-    /// Record normalized usage reported by a provider stream.
+    /// Record usage with cache reads and writes already included in the input total.
     pub fn record_tokens(&mut self, usage: crate::cost::TokenUsage) {
         self.call_count += 1;
         self.total_input_tokens += usage.input_tokens;
@@ -565,7 +541,7 @@ mod tests {
         let stats = tracker.stats();
         assert_eq!(stats.cache_read_tokens, 800);
         assert_eq!(stats.cache_write_tokens, 200);
-        assert!((stats.cache_hit_rate - 0.8).abs() < 1e-9);
+        assert!((stats.cache_hit_rate - 0.4).abs() < 1e-9);
     }
 
     #[test]
@@ -595,14 +571,13 @@ mod tests {
         }));
         tracker.record(&serde_json::json!({
             "input_tokens": 1000,
-            "cache_read_input_tokens": 900,
-            "cache_creation_input_tokens": 0
+            "input_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 80}
         }));
         let stats = tracker.stats();
         assert_eq!(stats.cache_read_tokens, 1400);
-        assert_eq!(stats.cache_write_tokens, 500);
+        assert_eq!(stats.cache_write_tokens, 580);
         assert_eq!(tracker.call_count(), 2);
-        assert!((stats.cache_hit_rate - 0.7).abs() < 1e-9);
+        assert!((stats.cache_hit_rate - 1400.0 / 3000.0).abs() < 1e-9);
     }
 
     #[test]

@@ -14,6 +14,13 @@ use tokio::io::AsyncReadExt;
 #[cfg(feature = "builtin-tools")]
 use tokio::process::Command;
 
+tokio::task_local! {
+    // Tokio filesystem calls keep running on the blocking pool if their waiter is dropped.
+    pub(crate) static FILE_WRITE_STARTED: std::cell::Cell<bool>;
+    // Only a spawned builtin shell owns a process group that must be reaped.
+    pub(crate) static SHELL_RUNNING: std::cell::Cell<bool>;
+}
+
 fn hashline_display_path(ctx: &ToolContext, full: &std::path::Path, requested: &str) -> String {
     if let Ok(rel) = full.strip_prefix(&ctx.workspace_root) {
         return rel.to_string_lossy().trim_start_matches('/').to_string();
@@ -108,6 +115,7 @@ pub(super) async fn write_file(
     source: Option<&str>,
     next: &str,
 ) -> std::io::Result<()> {
+    let _ = FILE_WRITE_STARTED.try_with(|started| started.set(true));
     let tracker = reads::current();
     let write = async {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -145,8 +153,12 @@ pub(crate) fn exec_write(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         };
         if let Some(parent) = full.parent() {
             if !tokio::fs::try_exists(parent).await.unwrap_or(false) {
+                let _ = FILE_WRITE_STARTED.try_with(|started| started.set(true));
                 if let Err(e) = tokio::fs::create_dir_all(parent).await {
                     return ToolResult::err("write", format!("mkdir failed: {e}"));
+                }
+                if ctx.cancellation.is_canceled() {
+                    return ToolResult::err("write", "turn cancelled");
                 }
             }
         }
@@ -419,52 +431,52 @@ async fn wait_and_drain(
     mut child: tokio::process::Child,
     timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), String> {
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    enum Stop {
+        Cancelled,
+        TimedOut,
+    }
 
+    // Keep bytes already read when the deadline drops the drain future.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
     let drain = async {
         let stdout_task = async {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf).await;
+            if let Some(mut pipe) = child.stdout.take() {
+                let _ = pipe.read_to_end(&mut stdout).await;
             }
-            buf
         };
         let stderr_task = async {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf).await;
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_end(&mut stderr).await;
             }
-            buf
         };
-        tokio::join!(stdout_task, stderr_task)
+        tokio::join!(stdout_task, stderr_task);
     };
-    let (buffers, mut stop_reason) =
-        match tokio::time::timeout_at(deadline, ctx.cancellation.run(drain)).await {
-            Ok(Ok(buffers)) => (Some(buffers), None),
-            Ok(Err(_)) => (None, Some("command cancelled".to_string())),
-            Err(_) => (
-                None,
-                Some(format!("command timed out after {}s", timeout.as_secs())),
-            ),
-        };
+    let mut stop_reason = match tokio::time::timeout_at(deadline, ctx.cancellation.run(drain)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => Some(Stop::Cancelled),
+        Err(_) => Some(Stop::TimedOut),
+    };
     // Pipes closing does not prove that a redirected descendant has stopped.
     // Never reap the direct child before the owned group is proved stopped.
-    let mut group = crate::tools::exec::OwnedProcessGroup::new(
-        child.id().ok_or("direct child ownership unavailable")?,
-    );
+    let pid = child.id().ok_or("direct child ownership unavailable")?;
+    let mut group = crate::tools::exec::OwnedProcessGroup::new(pid);
+    let handler = ctx
+        .process_settlement
+        .bash_inspection_handler
+        .lock()
+        .clone();
+    let mut delays = handler.iter().flat_map(|(delays, _)| delays.iter());
+    let mut report = handler.as_ref().map(|(_, report)| report);
     loop {
         if stop_reason.is_none() {
             if ctx.cancellation.is_canceled() {
-                stop_reason = Some("command cancelled".into());
+                stop_reason = Some(Stop::Cancelled);
             } else if tokio::time::Instant::now() >= deadline {
-                stop_reason = Some(format!("command timed out after {}s", timeout.as_secs()));
+                stop_reason = Some(Stop::TimedOut);
             }
         }
-        let retry = ctx.process_settlement.retry_notice();
-        tokio::pin!(retry);
-        retry.as_mut().enable();
         let control = Arc::clone(&ctx.process_settlement);
         let stopping = stop_reason.is_some();
         // Await each bounded helper completely; cancellation must not detach a
@@ -482,10 +494,7 @@ async fn wait_and_drain(
             Ok((owned, result)) => {
                 group = owned;
                 match result {
-                    Ok(true) => {
-                        ctx.process_settlement.clear();
-                        break;
-                    }
+                    Ok(true) => break,
                     Ok(false) => {
                         let _ = ctx
                             .cancellation
@@ -493,7 +502,25 @@ async fn wait_and_drain(
                             .await;
                     }
                     Err(error) => {
-                        ctx.process_settlement.record_unknown(error);
+                        if let Some(&delay) = delays.next() {
+                            // Keep the same unreaped child and the group's signal history.
+                            if delay.is_zero() {
+                                continue;
+                            }
+                            let wait = tokio::time::sleep(delay);
+                            if stopping {
+                                wait.await;
+                            } else {
+                                let wait = ctx.cancellation.run(wait);
+                                let _ = tokio::time::timeout_at(deadline, wait).await;
+                            }
+                            continue;
+                        }
+                        let (error, retry) =
+                            ctx.process_settlement.record_bash_unknown(pid, &error);
+                        if let Some(report) = report.take() {
+                            report(error);
+                        }
                         retry.await;
                     }
                 }
@@ -508,51 +535,43 @@ async fn wait_and_drain(
         }
     }
     let exit_code = loop {
-        let retry = ctx.process_settlement.retry_notice();
-        tokio::pin!(retry);
-        retry.as_mut().enable();
         match child.wait().await {
             Ok(status) => {
-                ctx.process_settlement.clear();
+                ctx.process_settlement.bash_reaped(pid);
                 break status.code().unwrap_or(-1);
             }
             Err(error) => {
-                ctx.process_settlement
-                    .record_unknown(format!("direct child reaping unconfirmed: {error}"));
+                let (_, retry) = ctx.process_settlement.record_bash_unknown(
+                    pid,
+                    &format!("direct child reaping unconfirmed: {error}"),
+                );
                 retry.await;
             }
         }
     };
-    if let Some(reason) = stop_reason {
-        Err(reason)
-    } else {
-        let (stdout, stderr) = buffers.ok_or("process output unavailable")?;
-        Ok((stdout, stderr, exit_code))
+    match stop_reason {
+        None => Ok((stdout, stderr, exit_code)),
+        Some(Stop::Cancelled) => Err("command cancelled".into()),
+        Some(Stop::TimedOut) => {
+            let mut error = format!("command timed out after {}s", timeout.as_secs());
+            if !stdout.is_empty() || !stderr.is_empty() {
+                error.push_str("\nPartial output:\n");
+                append_output(&mut error, &stdout, &stderr);
+            }
+            Err(error)
+        }
     }
 }
 
 #[cfg(feature = "builtin-tools")]
-fn format_output(stdout_buf: Vec<u8>, stderr_buf: Vec<u8>, exit_code: i32) -> String {
-    let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
-
-    let mut result = String::new();
-    if !stdout.is_empty() {
-        result.push_str(&stdout);
-    }
+fn append_output(result: &mut String, stdout: &[u8], stderr: &[u8]) {
+    result.push_str(&String::from_utf8_lossy(stdout));
     if !stderr.is_empty() {
-        if !result.is_empty() {
+        if !stdout.is_empty() {
             result.push_str("\n--- stderr ---\n");
         }
-        result.push_str(&stderr);
+        result.push_str(&String::from_utf8_lossy(stderr));
     }
-    if exit_code != 0 {
-        result.push_str(&format!("\n(exit code: {exit_code})"));
-    }
-    if result.is_empty() {
-        result = "(no output)".to_string();
-    }
-    result
 }
 
 #[cfg(feature = "builtin-tools")]
@@ -601,8 +620,10 @@ async fn run_bash_with_retry(
         #[cfg(unix)]
         cmd.process_group(0);
         let child = cmd.spawn().map_err(|e| format!("failed to execute: {e}"))?;
-        let (stdout_buf, stderr_buf, exit_code) =
-            wait_and_drain(ctx.clone(), child, timeout).await?;
+        let _ = SHELL_RUNNING.try_with(|running| running.set(true));
+        let output = wait_and_drain(ctx.clone(), child, timeout).await;
+        let _ = SHELL_RUNNING.try_with(|running| running.set(false));
+        let (stdout_buf, stderr_buf, exit_code) = output?;
         if ctx.os_sandbox.is_some() && is_sandbox_signal_flake(&stdout_buf, &stderr_buf, exit_code)
         {
             last_flake = Some(exit_code);
@@ -634,7 +655,16 @@ async fn run_bash_with_retry(
                 "OS sandbox aborted the process (exit {exit_code}, no output); refuse fail-open"
             ));
         }
-        let result = format_output(stdout_buf, stderr_buf, exit_code);
+        // Long output is previewed from the front. Keep failures in view.
+        let mut result = if exit_code == 0 {
+            String::new()
+        } else {
+            format!("(exit code: {exit_code})\n")
+        };
+        append_output(&mut result, &stdout_buf, &stderr_buf);
+        if result.is_empty() {
+            result.push_str("(no output)");
+        }
         ctx.capture_verification(&command, &working_dir, exit_code, &result);
         return Ok(result);
     }
@@ -685,39 +715,11 @@ pub(crate) fn exec_grep(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
             Err(e) => return ToolResult::err("grep", e),
         };
 
-        #[cfg(all(feature = "builtin-tools", feature = "fff"))]
+        #[cfg(feature = "builtin-tools")]
         {
-            let workspace_root = ctx.workspace_root.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let root = if full.is_file() {
-                    full.parent().unwrap_or(&workspace_root).to_path_buf()
-                } else {
-                    full
-                };
-                fff_grep(root, &pattern, context)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("search task failed: {e}")));
-
-            match result {
-                Ok(content) => ToolResult::ok("grep", content),
-                Err(e) => ToolResult::err("grep", e),
-            }
-        }
-
-        #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-        {
-            let workspace_root = ctx.workspace_root.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let root = if full.is_file() {
-                    full.parent().unwrap_or(&workspace_root).to_path_buf()
-                } else {
-                    full
-                };
-                stdlib_grep(&root, &pattern, context)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("search task failed: {e}")));
+            let result = tokio::task::spawn_blocking(move || grep(full, &pattern, context))
+                .await
+                .unwrap_or_else(|e| Err(format!("search task failed: {e}")));
 
             match result {
                 Ok(content) => ToolResult::ok("grep", content),
@@ -858,33 +860,42 @@ fn skip_dir_name(name: &str) -> bool {
     )
 }
 
+#[cfg(feature = "builtin-tools")]
+const SEARCH_FILE_LIMIT: usize = 2_000;
+
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-fn walk_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>, max: usize) {
-    if out.len() >= max {
-        return;
-    }
-    let entries = match std::fs::read_dir(root) {
-        Ok(e) => e,
-        Err(_) => return,
+fn walk_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
     };
     for entry in entries.flatten() {
-        if out.len() >= max {
-            return;
-        }
         let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
         if ft.is_dir() {
-            if skip_dir_name(&name) {
-                continue;
+            if !skip_dir_name(&entry.file_name().to_string_lossy()) && walk_files(&path, out) {
+                return true;
             }
-            walk_files(&path, out, max);
         } else if ft.is_file() {
+            if out.len() == SEARCH_FILE_LIMIT {
+                return true;
+            }
             out.push(path);
         }
+    }
+    false
+}
+
+#[cfg(feature = "builtin-tools")]
+fn search_output(mut output: String, empty: &str, partial: bool) -> String {
+    if output.is_empty() {
+        output.push_str(empty);
+    }
+    if partial {
+        format!("(partial search: limited to {SEARCH_FILE_LIMIT} files; narrow the path)\n{output}")
+    } else {
+        output
     }
 }
 
@@ -931,15 +942,22 @@ fn fff_grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<S
     })
 }
 
-#[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-fn stdlib_grep(root: &std::path::Path, pattern: &str, context: usize) -> Result<String, String> {
-    let re = regex::Regex::new(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
+#[cfg(feature = "builtin-tools")]
+fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<String, String> {
+    let meta = root.metadata().map_err(|e| format!("{}: {e}", root.display()))?;
     let mut files = Vec::new();
-    if root.is_file() {
-        files.push(root.to_path_buf());
+    let partial = if meta.is_file() {
+        files.push(root);
+        false
+    } else if meta.is_dir() {
+        #[cfg(feature = "fff")]
+        return fff_grep(root, pattern, context);
+        #[cfg(not(feature = "fff"))]
+        walk_files(&root, &mut files)
     } else {
-        walk_files(root, &mut files, 2_000);
-    }
+        return Err(format!("{}: expected a file or directory", root.display()));
+    };
+    let re = regex::Regex::new(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
     let mut out = String::new();
     let mut matches = 0usize;
     for path in files {
@@ -994,11 +1012,7 @@ fn stdlib_grep(root: &std::path::Path, pattern: &str, context: usize) -> Result<
             matches += 1;
         }
     }
-    Ok(if out.is_empty() {
-        "(no matches)".to_string()
-    } else {
-        out
-    })
+    Ok(search_output(out, "(no matches)", partial))
 }
 
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
@@ -1018,11 +1032,12 @@ fn glob_to_regex(pattern: &str) -> Result<regex::Regex, String> {
 fn stdlib_find(root: &std::path::Path, pattern: &str) -> Result<String, String> {
     let re = glob_to_regex(pattern)?;
     let mut files = Vec::new();
-    if root.is_file() {
+    let partial = if root.is_file() {
         files.push(root.to_path_buf());
+        false
     } else {
-        walk_files(root, &mut files, 2_000);
-    }
+        walk_files(root, &mut files)
+    };
     let mut out = Vec::new();
     for path in files {
         let path_str = path.to_string_lossy();
@@ -1034,11 +1049,7 @@ fn stdlib_find(root: &std::path::Path, pattern: &str) -> Result<String, String> 
             }
         }
     }
-    Ok(if out.is_empty() {
-        "(no files found)".to_string()
-    } else {
-        out.join("\n")
-    })
+    Ok(search_output(out.join("\n"), "(no files found)", partial))
 }
 
 #[cfg(all(test, feature = "builtin-tools"))]

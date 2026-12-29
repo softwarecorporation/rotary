@@ -1,10 +1,11 @@
 //! Observe completed builtins, never run a checker or re-open a model-supplied path.
-use super::{Agent, Event, Message, ToolContext, ToolResult};
+use super::{Agent, Event, ToolContext, ToolEffect, ToolResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const MAX_FILES: usize = 4;
@@ -163,13 +164,19 @@ enum Kind {
 
 #[cfg(feature = "builtin-tools")]
 fn script_started(program: &str, script: &str, output: &str) -> bool {
+    let runs_check = |cmd: &str| {
+        matches!(
+            (script, classify_command(cmd, Some(output), true)),
+            ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build))
+        )
+    };
     let prefix = &output.as_bytes()[..output.len().min(MAX_BYTES)];
     let prefix = String::from_utf8_lossy(prefix);
     let mut lines = prefix.lines().map(str::trim);
     if matches!(program, "yarn" | "bun") {
         return lines
             .find_map(|line| line.strip_prefix("$ "))
-            .is_some_and(|cmd| runs_check(cmd, script));
+            .is_some_and(runs_check);
     }
     // npm and pnpm print the lifecycle name followed by the command they launch.
     while let Some(line) = lines.next() {
@@ -180,7 +187,7 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
                 return lines
                     .next()
                     .and_then(|line| line.strip_prefix("> "))
-                    .is_some_and(|cmd| runs_check(cmd, script));
+                    .is_some_and(runs_check);
             }
         }
     }
@@ -188,20 +195,95 @@ fn script_started(program: &str, script: &str, output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
-fn runs_check(command: &str, script: &str) -> bool {
-    matches!(
-        (script, classify_command(command, None)),
-        ("test", Some(Kind::Test)) | ("build" | "typecheck", Some(Kind::Build))
-    )
-}
-
-#[cfg(feature = "builtin-tools")]
 fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
-    classify_command(command, Some((exit, output)))
+    classify_command(command, (exit == 0).then_some(output), false)
 }
 
 #[cfg(feature = "builtin-tools")]
-fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind> {
+fn go_test_passed(output: &str) -> bool {
+    // Go still prints PASS and an ok package line when every test skipped.
+    let verbose_pass = |line: &str| line.trim().starts_with("--- PASS: ");
+    output.lines().any(|line| {
+        if !line.trim_start().starts_with('{') {
+            return verbose_pass(line);
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        match event["Action"].as_str() {
+            Some("pass") => event["Test"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty()),
+            // `go test -json` wraps each line in an output event.
+            Some("output") => event["Output"].as_str().is_some_and(verbose_pass),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(feature = "builtin-tools")]
+fn pytest_only_skips(output: &str) -> bool {
+    // Bash appends stderr after stdout, including Bun's script announcement.
+    let stdout = output
+        .rsplit_once("\n--- stderr ---\n")
+        .map_or(output, |(out, _)| out);
+    // A skip in a progress line is not the final, timed pytest summary.
+    let tail = &stdout.as_bytes()[stdout.len().saturating_sub(MAX_BYTES)..];
+    let text = String::from_utf8_lossy(tail);
+    let line = text.trim_end().lines().next_back().unwrap_or_default();
+    let Some((counts, duration)) = line.split_once(" in ") else {
+        return false;
+    };
+    let Some(seconds) = duration
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.strip_suffix('s'))
+    else {
+        return false;
+    };
+    if seconds.parse::<f64>().is_err() {
+        return false;
+    }
+    let mut skipped = false;
+    for part in counts.trim_start_matches('=').trim().split(", ") {
+        let Some((n, status)) = part.split_once(' ') else {
+            return false;
+        };
+        if !n.parse::<u32>().is_ok_and(|n| n > 0) {
+            return false;
+        }
+        match status {
+            "skipped" => skipped = true,
+            "deselected" | "warning" | "warnings" => (),
+            _ => return false,
+        }
+    }
+    skipped
+}
+
+#[cfg(feature = "builtin-tools")]
+fn bun_tests_skipped(output: &str) -> bool {
+    let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
+    let text = String::from_utf8_lossy(tail);
+    let mut lines = text.lines().rev().map(str::trim);
+    while let Some(line) = lines.next() {
+        // Bun includes skipped and todo cases in “Ran”. Prefer the final pass count to test logs.
+        if line.starts_with("Ran ") && line.contains(" across ") {
+            return lines.find_map(|s| s.strip_suffix(" pass")?.parse::<u32>().ok()) == Some(0);
+        }
+        if matches!(
+            line,
+            "No tests found!" | "The following filters did not match any test files:"
+        ) || (line.starts_with("error: regex ") && line.contains(" matched 0 tests."))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "builtin-tools")]
+fn classify_command(command: &str, success_output: Option<&str>, in_script: bool) -> Option<Kind> {
     // Do not mistake the exit status of a pipeline or a trailing command for a test result.
     if command.contains([';', '|', '&', '\n', '`', '$', '(', ')', '\\', '<', '>']) {
         return None;
@@ -254,7 +336,7 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
     }
     // Make targets are project-defined and inherited MAKEFLAGS can silently skip recipes.
     match (program, words.next(), words.next()) {
-        ("tsc", None | Some("--noEmit"), None) if package.is_none() => Some(Kind::Build),
+        ("tsc", None | Some("--noEmit"), None) if in_script => Some(Kind::Build),
         ("cargo" | "go", Some("build" | "check" | "clippy"), _) => Some(Kind::Build),
         ("npm" | "pnpm" | "yarn", Some(script @ "test"), _)
         | (
@@ -263,8 +345,8 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
             Some(script @ ("build" | "typecheck" | "test")),
         ) => {
             // Inherited config can make a missing script exit zero without running anything.
-            let (exit, output) = package?;
-            if exit == 0 && !script_started(program, script, output) {
+            if in_script || success_output.is_some_and(|out| !script_started(program, script, out))
+            {
                 return None;
             }
             Some(if script == "test" {
@@ -273,9 +355,17 @@ fn classify_command(command: &str, package: Option<(i32, &str)>) -> Option<Kind>
                 Kind::Build
             })
         }
-        ("cargo" | "go" | "bun", Some("test"), _)
-        | ("pytest" | "jest" | "vitest", _, _)
-        | ("python" | "python3", Some("-m"), Some("pytest")) => Some(Kind::Test),
+        ("go", Some("test"), _) => success_output
+            .is_none_or(go_test_passed)
+            .then_some(Kind::Test),
+        ("bun", Some("test"), _) if success_output.is_some_and(bun_tests_skipped) => None,
+        ("pytest", _, _) | ("python" | "python3", Some("-m"), Some("pytest")) => {
+            if success_output.is_some_and(pytest_only_skips) {
+                return None;
+            }
+            Some(Kind::Test)
+        }
+        ("cargo" | "bun", Some("test"), _) | ("jest" | "vitest", _, _) => Some(Kind::Test),
         _ => None,
     }
 }
@@ -302,7 +392,7 @@ pub(crate) struct Summary {
 impl Summary {
     #[cfg(feature = "builtin-tools")]
     fn parse(kind: Kind, exit_code: i32, output: &str) -> Self {
-        let partial = output.len() > MAX_BYTES;
+        let mut reported_tests = false;
         let mut counts = Counts::default();
         let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
         for line in String::from_utf8_lossy(tail).lines().map(str::trim) {
@@ -338,14 +428,20 @@ impl Summary {
                     || matches!(first, Some("Tests:" | "Tests"))
                     || pytest)
             {
-                let mut last = 0;
+                let mut last = None;
                 for word in line.split_whitespace() {
-                    match word.trim_end_matches([';', ',']) {
-                        "passed" => counts.passed = counts.passed.saturating_add(last),
-                        "failed" => counts.failed = counts.failed.saturating_add(last),
+                    match (last, word.trim_end_matches([';', ','])) {
+                        (Some(n), "passed") => {
+                            counts.passed = counts.passed.saturating_add(n);
+                            reported_tests = true;
+                        }
+                        (Some(n), "failed") => {
+                            counts.failed = counts.failed.saturating_add(n);
+                            reported_tests = true;
+                        }
                         _ => (),
                     }
-                    last = word.parse::<u32>().unwrap_or_default() as i64;
+                    last = word.parse::<u32>().ok().map(i64::from);
                 }
             }
         }
@@ -353,10 +449,90 @@ impl Summary {
             kind,
             exit_code,
             success: exit_code == 0,
-            partial,
+            partial: output.len() > MAX_BYTES || (matches!(kind, Kind::Test) && !reported_tests),
             counts,
             delta: None,
         }
+    }
+}
+
+/// Shared by a delegation tree only while its agents use the same checkout.
+pub(crate) struct Workspace {
+    roots: Arc<Mutex<HashMap<PathBuf, Weak<Self>>>>,
+    changes: Mutex<Changes>,
+}
+
+impl Workspace {
+    pub(super) fn for_root(root: &Path, previous: Option<&Arc<Self>>) -> Arc<Self> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        // A worker may still be writing to a checkout the lead left and revisited.
+        let roots = previous.map(|w| Arc::clone(&w.roots)).unwrap_or_default();
+        let mut live = roots.lock();
+        if let Some(shared) = live.get(&root).and_then(Weak::upgrade) {
+            return shared;
+        }
+        live.retain(|_, workspace| workspace.strong_count() != 0);
+        let workspace = Arc::new(Self {
+            roots: Arc::clone(&roots),
+            changes: Mutex::default(),
+        });
+        live.insert(root, Arc::downgrade(&workspace));
+        workspace
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>) -> Mutation {
+        let mut changes = self.changes.lock();
+        changes.generation += 1;
+        changes.running += 1;
+        Mutation {
+            workspace: Arc::clone(self),
+            // A check cannot certify an overlapping write, in either start order.
+            started_at: (changes.running == 1).then_some(changes.generation),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    generation: u64,
+    running: usize,
+}
+
+pub(crate) struct Mutation {
+    workspace: Arc<Workspace>,
+    started_at: Option<u64>,
+}
+
+impl Drop for Mutation {
+    fn drop(&mut self) {
+        self.workspace.changes.lock().running -= 1;
+    }
+}
+
+pub(super) struct Feedback {
+    pub(super) workspace: Arc<Workspace>,
+    pub(super) state: Mutex<State>,
+}
+
+impl Feedback {
+    pub(super) fn new(root: &Path, parent: Option<&Arc<Workspace>>) -> Self {
+        Self {
+            workspace: Workspace::for_root(root, parent),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn begin(&self, effect: ToolEffect) -> Option<Mutation> {
+        let reason = match effect {
+            ToolEffect::Process => "process",
+            ToolEffect::Write => "edit",
+            _ => return None,
+        };
+        let mut state = self.state.lock();
+        state.stale = Some(reason);
+        let mutation = self.workspace.begin();
+        state.started_at = mutation.started_at;
+        Some(mutation)
     }
 }
 
@@ -365,39 +541,42 @@ pub(super) struct State {
     latest: Option<Arc<Summary>>,
     #[cfg(feature = "builtin-tools")]
     key: Option<[u8; 32]>,
+    started_at: Option<u64>,
     stale: Option<&'static str>,
 }
 
 impl Agent {
-    /// Opt into post-edit syntax checks and summaries of explicit bash checks.
+    /// Opt into response countdowns, post-edit syntax checks and summaries of
+    /// explicit bash checks for this agent and workers spawned with its authority.
     /// Disabled by default. No additional commands or filesystem reads are issued.
     pub fn set_feedback_enabled(&mut self, enabled: bool) {
         if enabled != self.feedback.is_some() {
-            self.feedback = enabled.then(Mutex::default);
+            self.feedback = enabled.then(|| Feedback::new(&self.workspace_root, None));
         }
     }
 
     pub(super) fn invalidate_verification(&self, reason: &'static str) {
-        if let Some(state) = &self.feedback {
-            state.lock().stale = Some(reason);
+        if let Some(feedback) = &self.feedback {
+            feedback.state.lock().stale = Some(reason);
         }
     }
 
-    pub(super) fn append_verification_state(&self, messages: &mut Vec<Message>) {
-        let Some(state) = &self.feedback else { return };
-        let Some(summary) = self.session.read().verification.clone() else {
-            return;
-        };
+    pub(super) fn verification_state(&self) -> Option<(Arc<Summary>, String)> {
+        let feedback = self.feedback.as_ref()?;
+        let summary = self.session.read().verification.clone()?;
         // Only the live allocation from our dispatch is eligible for freshness. Even an
         // identical summary deserialized into this same Agent is historical evidence.
-        let state = state.lock();
+        let state = feedback.state.lock();
         let reason = match &state.latest {
-            Some(current) if Arc::ptr_eq(current, &summary) => state.stale,
+            Some(current) if Arc::ptr_eq(current, &summary) => state.stale.or_else(|| {
+                (state.started_at != Some(feedback.workspace.changes.lock().generation))
+                    .then_some("shared workspace activity")
+            }),
             _ => Some("resume"),
         };
         let freshness = if reason.is_some() { "stale" } else { "fresh" };
         let overlay = json!({"freshness":freshness,"reason":reason,"last_verification":summary});
-        messages.push(Message::user(format!("[verification state] {overlay}")));
+        Some((summary, format!("[verification state] {overlay}")))
     }
 
     /// Return true when the edit's end event is deferred until batch completion.
@@ -434,11 +613,11 @@ impl Agent {
             }
             #[cfg(feature = "builtin-tools")]
             Some(Capture::Verification(mut summary, key)) => {
-                let Some(state) = &self.feedback else {
+                let Some(feedback) = &self.feedback else {
                     return false;
                 };
                 let mut session = self.session.write();
-                let mut state = state.lock();
+                let mut state = feedback.state.lock();
                 if let Some(old) = state.latest.as_ref().filter(|s| {
                     session
                         .verification
@@ -461,11 +640,9 @@ impl Agent {
                     .push_str(&format!("{MARKER}{}", json!(summary)));
                 let summary = Arc::new(summary);
                 session.verification = Some(summary.clone());
-                *state = State {
-                    latest: Some(summary),
-                    key: Some(key),
-                    stale: None,
-                };
+                state.latest = Some(summary);
+                state.key = Some(key);
+                state.stale = None;
             }
             None => (),
         }
@@ -477,6 +654,7 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::agent::{ToolCall, ToolRegistry};
+    use crate::provider::Message;
 
     fn agent(root: &Path) -> Agent {
         let mut agent = Agent::new();
@@ -502,11 +680,20 @@ mod tests {
         let mut agent = agent(root.path());
         std::fs::write(root.path().join("large.rs"), " ".repeat(MAX_BYTES) + "x").unwrap();
         let calls = [
-            call("1", "write", json!({"path":"a.json","content":"{"})),
+            call(
+                "1",
+                "write",
+                json!({"path":"a.json","content":"[left,right]"}),
+            ),
+            call(
+                "first",
+                "edit",
+                json!({"path":"a.json","old_string":"left","new_string":"1"}),
+            ),
             call(
                 "2",
                 "edit",
-                json!({"path":"./a.json","old_string":"{","new_string":"{}"}),
+                json!({"path":"./a.json","old_string":"right","new_string":"2"}),
             ),
             call(
                 "3",
@@ -537,16 +724,25 @@ mod tests {
             }
         });
         let results = agent.execute_tools_sync(&calls, &ctx, None).await;
+        assert!(results
+            .iter()
+            .map(|r| &r.id)
+            .eq(calls.iter().map(|c| &c.id)));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.json")).unwrap(),
+            "[1,2]"
+        );
         assert!(!results[0].content.contains("[syntax]"));
+        assert!(!results[1].is_error && !results[1].content.contains("[syntax]"));
         assert!(
-            results[1].content.contains("\"status\":\"ok\""),
+            results[2].content.contains("\"status\":\"ok\""),
             "{results:?}"
         );
-        assert!(results[2].content.contains("\"status\":\"error\""));
-        assert!(!results[2].is_error);
-        assert!(results[3].is_error && !results[3].content.contains("[syntax]"));
-        assert!(results[4].content.contains("\"line\":2"));
-        assert!(results[5].content.contains("size limit"));
+        assert!(results[3].content.contains("\"status\":\"error\""));
+        assert!(!results[3].is_error);
+        assert!(results[4].is_error && !results[4].content.contains("[syntax]"));
+        assert!(results[5].content.contains("\"line\":2"));
+        assert!(results[6].content.contains("size limit"));
         assert_eq!(events.lock().len(), calls.len());
         for result in results {
             assert!(events.lock().contains(&result.content));
@@ -562,9 +758,7 @@ mod tests {
         runner.append_message(Message::tool("fake", format!("text{MARKER}{fake}")));
         let saved = runner.session.read().save_jsonl(root.path()).unwrap();
         *runner.session.write() = crate::session::Session::load_jsonl(&saved).unwrap();
-        let mut overlays = Vec::new();
-        runner.append_verification_state(&mut overlays);
-        assert!(overlays.is_empty());
+        assert!(runner.verification_state().is_none());
     }
 
     #[test]
@@ -604,17 +798,10 @@ mod tests {
             "make build",
             "make clippy",
         ] {
-            assert!(
-                classify(command, 0, "> app@1 build\n> tsc\n$ tsc").is_none(),
-                "{command}"
-            );
+            let output = "> app@1 build\n> tsc\n$ tsc\n--- PASS: TestLocal (0.01s)";
+            assert!(classify(command, 0, output).is_none(), "{command}");
         }
-        for command in [
-            "cargo test --no-fail-fast",
-            "go test -count=1",
-            "bun test",
-            "vitest run",
-        ] {
+        for command in ["cargo test --no-fail-fast", "bun test", "vitest run"] {
             assert!(
                 matches!(classify(command, 0, ""), Some(Kind::Test)),
                 "{command}"
@@ -670,6 +857,160 @@ mod tests {
     }
 
     #[test]
+    fn package_scripts_must_run_tests_to_verify_a_fix() {
+        for (command, output) in [
+            ("npm test", "> test\n> pytest -q\n1 skipped in 0.01s"),
+            (
+                "bun run test",
+                "1 skipped in 0.01s\n\n--- stderr ---\n$ python3 -m pytest -q\n",
+            ),
+            (
+                "pnpm test",
+                "> app@1 test\n> go test ./...\n?   \tlib\t[no test files]",
+            ),
+            ("npm test", "> test\n> go test ./...\nok  \tlib\t0.071s"),
+        ] {
+            assert!(classify(command, 0, output).is_none(), "{command}");
+            assert!(matches!(classify(command, 1, output), Some(Kind::Test)));
+        }
+        assert!(matches!(
+            classify(
+                "npm test",
+                0,
+                "> test\n> pytest -q\n1 passed, 1 skipped in 0.01s"
+            ),
+            Some(Kind::Test)
+        ));
+    }
+
+    #[test]
+    fn bun_must_run_a_test_to_verify_a_fix() {
+        let command = "bun test --pass-with-no-tests";
+        for output in [
+            "No tests found!\n\nTests need a matching filename",
+            "The following filters did not match any test files:\n missing",
+            "error: regex \"absent\" matched 0 tests. Searched 1 file (skipping 4 tests) [9.00ms]",
+            " 0 pass\n 0 fail\nRan 0 tests across 1 file. [9.00ms]",
+            " 0 pass\n 1 skip\n 0 fail\nRan 1 test across 1 file. [9.00ms]",
+            " 0 pass\n 1 todo\n 0 fail\nRan 1 test across 1 file. [9.00ms]",
+        ] {
+            assert!(classify(command, 0, output).is_none(), "{output}");
+            assert!(classify("bun run test", 0, &format!("$ bun test\n{output}")).is_none());
+            assert!(matches!(classify(command, 1, output), Some(Kind::Test)));
+        }
+        let mixed = "No tests found!\n 0 pass\n 1 pass\n 1 skip\n 0 fail\nRan 2 tests across 1 file. [9.00ms]";
+        assert!(matches!(classify(command, 0, mixed), Some(Kind::Test)));
+    }
+
+    #[test]
+    fn empty_go_test_runs_are_not_fresh_verification() {
+        let empty = "?   \texample.org/lib\t[no test files]";
+        let filtered = "ok  \texample.org/app\t(cached) [no tests to run]";
+        let package = "ok  \texample.org/cli\t0.071s";
+        // Without a package argument Go prints the warning followed by a plain `ok`.
+        let warning = "testing: warning: no tests to run\nPASS";
+        let output = |line: &str| json!({"Action":"output", "Output":format!("{line}\n")});
+        let skip = "--- SKIP: TestOffline (0.00s)";
+        let skipped = json!({"Action":"skip", "Test":"TestOffline"});
+        let ok = json!({"Action":"pass", "Package":"example.org/cli"});
+        let large = format!("{empty}\n").repeat(MAX_BYTES / empty.len() + 1);
+        for (command, text) in [
+            ("go test -count=1", String::new()),
+            ("go test ./...", package.to_owned()),
+            ("go test ./...", format!("{empty}\n{package}")),
+            ("go test ./...", format!("{large}{package}")),
+            ("go test ./...", format!("{warning}\n{filtered}\n{package}")),
+            ("go test ./lib", empty.to_owned()),
+            ("go test ./...", large.clone()),
+            ("go test -run Missing ./...", format!("{filtered}\n{empty}")),
+            ("go test -run Missing", format!("{warning}\n{package}")),
+            ("go test -json ./lib", output(empty).to_string()),
+            ("go test -v", format!("{skip}\nPASS\n{package}")),
+            ("go test -json", ok.to_string()),
+            (
+                "go test -json",
+                json!({"Action":"pass", "Test":""}).to_string(),
+            ),
+            (
+                "go test -json",
+                format!("{}\n{}", output(package), output(empty)),
+            ),
+            ("go test -json", format!("{}\n{ok}", output(skip))),
+            ("go test -json", format!("{skipped}\n{ok}")),
+        ] {
+            assert!(classify(command, 0, &text).is_none(), "{command}");
+            assert!(matches!(classify(command, 1, &text), Some(Kind::Test)));
+        }
+        let pass = "--- PASS: TestLocal (0.01s)";
+        let passed = json!({"Action":"pass", "Test":"TestLocal"});
+        for (command, text) in [
+            (
+                "go test -count=1 -v",
+                format!("{skip}\n{pass}\nPASS\n{package}"),
+            ),
+            ("go test -v ./...", format!("{large}{pass}\n{package}")),
+            ("go test -json", format!("{passed}\n{skipped}\n{ok}")),
+            ("go test -json", output(pass).to_string()),
+            (
+                "bun run test",
+                format!("{pass}\nPASS\n{package}\n--- stderr ---\n$ go test -v"),
+            ),
+        ] {
+            assert!(
+                matches!(classify(command, 0, &text), Some(Kind::Test)),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_skips_alone_do_not_verify_a_fix() {
+        let noisy = format!(
+            "1 skipped in 0.01s\n--- stderr ---\n{}",
+            "x".repeat(MAX_BYTES + 1)
+        );
+        for command in ["pytest -q", "python3 -m pytest -k skip"] {
+            for output in [
+                "1 skipped in 0.01s",
+                "=== 2 skipped, 3 deselected in 0.02s ===",
+                "1 skipped, 2 warnings in 70.01s (0:01:10)",
+                &noisy,
+            ] {
+                assert!(
+                    classify(command, 0, output).is_none(),
+                    "{command}: {output}"
+                );
+                assert!(matches!(classify(command, 1, output), Some(Kind::Test)));
+            }
+            for output in [
+                "1 passed, 2 skipped in 0.01s",
+                "2 skipped, 1 xfailed in 0.01s",
+                "2 skipped in 0.01s\n1 passed in 0.02s",
+                "1 passed in 0.02s\n1 skipped in teardown",
+            ] {
+                assert!(
+                    matches!(classify(command, 0, output), Some(Kind::Test)),
+                    "{output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unreported_test_counts_are_partial_not_measured_zeros() {
+        for output in [
+            "--- PASS: TestLocal (0.01s)\nPASS\nok  \texample.org/app\t0.071s",
+            "1 warning",
+            "Tests: pending",
+        ] {
+            let summary = Summary::parse(Kind::Test, 0, output);
+            assert!(summary.success && summary.partial, "{output}");
+        }
+        assert!(!Summary::parse(Kind::Test, 0, "test result: ok. 0 passed; 0 failed;").partial);
+        assert!(!Summary::parse(Kind::Build, 0, "").partial);
+    }
+
+    #[test]
     fn test_counts_exclude_suites_snapshots_and_log_lines() {
         for (output, expected) in [
             ("Test Suites: 1 failed, 2 passed, 3 total\nTests: 2 failed, 10 passed, 12 total\nSnapshots: 3 passed, 3 total", (10, 2)),
@@ -704,6 +1045,191 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shell_preview_shows_a_nonzero_exit_even_without_a_verification_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = agent(root.path());
+        let ctx = Arc::new(runner.tool_context());
+        let command = format!(
+            "printf '%{}s' x; exit 23",
+            crate::tools::spill::DEFAULT_PREVIEW_BYTES
+        );
+        let calls = [call("check", "bash", json!({"command":command}))];
+        let results = runner.execute_tools_sync(&calls, &ctx, None).await;
+        assert!(results[0].spill.is_some());
+        assert!(results[0].content.contains("(exit code: 23)"));
+    }
+
+    #[cfg(unix)]
+    fn check_unchanged(root: &Path) -> [ToolCall; 1] {
+        use std::os::unix::fs::PermissionsExt;
+        let cargo = root.join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\ntest ! -f changed\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        [call("c", "bash", json!({"command":"PATH=. cargo check"}))]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_file_write_keeps_overlapping_checks_stale() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::unix::pipe::OpenOptions;
+
+        let root = tempfile::tempdir().unwrap();
+        let check = check_unchanged(root.path());
+        let mut runner = agent(root.path());
+        runner.set_feedback_enabled(true);
+        let ctx = Arc::new(runner.tool_context());
+        let path = root.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let receiver = OpenOptions::new().open_receiver(&path).unwrap();
+        let keep_open = OpenOptions::new().open_sender(&path).unwrap();
+        // Use a blocking reader: kqueue can miss the first write to a named pipe.
+        let mut reader = tokio::fs::File::from_std(receiver.into_blocking_fd().unwrap().into());
+        // The first byte proves the blocking write started. The rest cannot fit in the pipe.
+        let size = 2 * 1024 * 1024;
+        let write = [call(
+            "w",
+            "write",
+            json!({"path":"pipe","content":"x".repeat(size)}),
+        )];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pending = runner.execute_tools_sync(&write, &ctx, None);
+            tokio::pin!(pending);
+            tokio::select! {
+                result = &mut pending => panic!("write did not block: {result:?}"),
+                byte = reader.read_u8() => assert_eq!(byte.unwrap(), b'x'),
+            }
+            drop(keep_open);
+            runner.cancel();
+            assert!(pending.await[0].is_error);
+            let next = Arc::new(runner.tool_context());
+            runner.execute_tools_sync(&check, &next, None).await;
+            let (summary, overlay) = runner.verification_state().unwrap();
+            assert!(
+                summary.success && overlay.contains("\"stale\""),
+                "{overlay}"
+            );
+            assert_eq!(
+                tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                    .await
+                    .unwrap(),
+                size as u64 - 1
+            );
+            while runner
+                .feedback
+                .as_ref()
+                .unwrap()
+                .workspace
+                .changes
+                .lock()
+                .running
+                != 0
+            {
+                tokio::task::yield_now().await;
+            }
+            assert!(runner.verification_state().unwrap().1.contains("\"stale\""));
+            runner.execute_tools_sync(&check, &next, None).await;
+            assert!(runner.verification_state().unwrap().1.contains("\"fresh\""));
+        })
+        .await
+        .expect("cancellation should return without waiting for the pipe to drain");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_workers_invalidate_checks_without_sharing_results() {
+        let root = tempfile::tempdir().unwrap();
+        let isolated = root.path().join(".rx4/worktrees/worker");
+        std::fs::create_dir_all(&isolated).unwrap();
+        let check = check_unchanged(root.path());
+        let mut lead = agent(root.path());
+        lead.set_feedback_enabled(true);
+        let worker = |path: &Path| {
+            let mut child = agent(path);
+            child.inherit_subagent_authority(
+                &lead.subagent_authority(),
+                crate::permissions::Policy::full_access(),
+                None,
+                10,
+            );
+            child
+        };
+        let mut shared = worker(&root.path().join(".rx4/.."));
+        let alias = root.path().join(".rx4/checkout");
+        std::os::unix::fs::symlink(root.path(), &alias).unwrap();
+        shared.set_workspace_root(alias);
+        let separate = worker(&isolated);
+        // The original worker remains live while the host leaves and returns.
+        lead.set_workspace_root(&isolated);
+        lead.set_workspace_root(root.path());
+        let write = [call("w", "write", json!({"path":"changed","content":"x"}))];
+        let ctx = Arc::new(lead.tool_context());
+        lead.execute_tools_sync(&check, &ctx, None).await;
+        assert!(shared.verification_state().is_none());
+        let result = separate
+            .execute_tools_sync(&write, &Arc::new(separate.tool_context()), None)
+            .await;
+        assert!(isolated.join("changed").exists(), "{result:?}");
+        assert!(lead.verification_state().unwrap().1.contains("\"fresh\""));
+
+        shared
+            .execute_tools_sync(&write, &Arc::new(shared.tool_context()), None)
+            .await;
+        assert!(root.path().join("changed").exists());
+        let (previous, overlay) = lead.verification_state().unwrap();
+        assert!(
+            previous.success && overlay.contains("\"stale\""),
+            "{overlay}"
+        );
+        lead.execute_tools_sync(&check, &ctx, None).await;
+        let (rerun, overlay) = lead.verification_state().unwrap();
+        assert!(!rerun.success && overlay.contains("\"fresh\""), "{overlay}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_process_can_edit_after_a_check_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let check = check_unchanged(root.path());
+        let mut runner = agent(root.path());
+        runner.set_feedback_enabled(true);
+        let ctx = Arc::new(runner.tool_context());
+        let spawn = [call(
+            "start",
+            "exec",
+            json!({"action":"spawn","program":"/bin/sh","args":["-c","read go && : > changed"]}),
+        )];
+        let results = runner.execute_tools_sync(&spawn, &ctx, None).await;
+        let process: crate::tools::exec::ExecProcess =
+            serde_json::from_str(&results[0].content).unwrap();
+        runner.execute_tools_sync(&check, &ctx, None).await;
+        runner.write_stdin(&process.process_id, b"go\n").unwrap();
+        assert_eq!(
+            runner.wait_exec(&process.process_id).unwrap().exit_code,
+            Some(0)
+        );
+        assert!(root.path().join("changed").exists());
+        let (previous, overlay) = runner.verification_state().unwrap();
+        assert!(
+            previous.success && overlay.contains("\"stale\""),
+            "{overlay}"
+        );
+        runner.execute_tools_sync(&check, &ctx, None).await;
+        let (rerun, overlay) = runner.verification_state().unwrap();
+        assert!(!rerun.success && overlay.contains("\"fresh\""), "{overlay}");
+
+        let direct = runner.spawn_exec("rm", &["changed".into()]).unwrap();
+        runner.wait_exec(&direct.process_id).unwrap();
+        assert!(!root.path().join("changed").exists());
+        assert!(runner.verification_state().unwrap().1.contains("\"stale\""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn bash_feedback_survives_spill_and_becomes_stale_on_edit_compaction_and_resume() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -722,17 +1248,21 @@ mod tests {
         };
         assert_eq!(summary(&failed[0])["exit_code"], 101);
         let overlay = |a: &Agent| {
-            a.request_messages_with_todo_state()
+            a.request_messages_with_overlays(&mut Default::default())
                 .last()
                 .unwrap()
                 .content
                 .clone()
         };
         assert!(overlay(&runner).contains("\"fresh\""));
+        let go = root.path().join("go");
+        std::fs::write(&go, "#!/bin/sh\nprintf 'ok  \\tlib\\t0.071s\\n'\n").unwrap();
+        std::fs::set_permissions(go, std::fs::Permissions::from_mode(0o755)).unwrap();
         let npm = root.path().join("npm");
         std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o755)).unwrap();
         for command in [
+            "PATH=. go test ./...",
             "PATH=. npm run build --if-present",
             "PATH=. npm_config_if_present=true npm run build",
             "PATH=. npm run build",
@@ -832,6 +1362,8 @@ mod tests {
             .await;
         assert!(overlay(&runner).contains("\"stale\""));
         resumed.clear_messages();
-        assert!(resumed.request_messages_with_todo_state().is_empty());
+        assert!(resumed
+            .request_messages_with_overlays(&mut Default::default())
+            .is_empty());
     }
 }

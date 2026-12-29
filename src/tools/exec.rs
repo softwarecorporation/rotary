@@ -1,3 +1,4 @@
+use crate::agent::feedback::{Mutation, Workspace};
 use crate::agent::{ToolContext, ToolFuture, ToolResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub struct ExecSession {
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     protocol_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+    // The program can still write after spawn returns, even during a cleanup retry.
+    _mutation: Option<Mutation>,
 }
 
 #[derive(Default)]
@@ -107,7 +110,7 @@ impl ExecRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-    #[cfg(feature = "script")]
+
     pub(crate) fn with_settlement_control(settlement: Arc<ProcessSettlementControl>) -> Self {
         Self {
             settlement,
@@ -116,11 +119,24 @@ impl ExecRegistry {
     }
 
     pub fn spawn(self: &Arc<Self>, program: &str, args: &[String]) -> Result<ExecProcess, String> {
+        self.spawn_in(program, args, None, None)
+    }
+
+    pub(crate) fn spawn_in(
+        &self,
+        program: &str,
+        args: &[String],
+        workspace: Option<&std::path::Path>,
+        verification: Option<&Arc<Workspace>>,
+    ) -> Result<ExecProcess, String> {
         let mut sessions = self.sessions.lock();
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("process registry is shutting down".into());
         }
         let mut cmd = Command::new(program);
+        if let Some(root) = workspace {
+            cmd.current_dir(root);
+        }
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -130,6 +146,7 @@ impl ExecRegistry {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        let mutation = verification.map(Workspace::begin);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {program}: {e}"))?;
@@ -155,6 +172,7 @@ impl ExecRegistry {
                 stdout_thread,
                 stderr_thread,
                 protocol_done: None,
+                _mutation: mutation,
             },
         );
         Ok(ExecProcess { process_id })
@@ -236,6 +254,7 @@ impl ExecRegistry {
                     stdout_thread: None,
                     stderr_thread: None,
                     protocol_done: Some(done.clone()),
+                    _mutation: None,
                 },
             );
             Ok(ProtocolProcess {
@@ -258,16 +277,12 @@ impl ExecRegistry {
         session
             .group
             .try_settle(&self.settlement)
-            .inspect_err(|error| self.settlement.record_unknown(error.clone()))
+            .inspect_err(|error| self.settlement.record_exec_unknown(id, error))
     }
 
     #[cfg(feature = "script")]
     pub(crate) fn finish_protocol(&self, id: &str) -> Result<(), String> {
-        self.kill_if_present(id)?;
-        if self.sessions.lock().is_empty() {
-            self.settlement.clear();
-        }
-        Ok(())
+        self.kill_if_present(id).map(|_| ())
     }
 
     pub fn settlement_control(&self) -> Arc<ProcessSettlementControl> {
@@ -279,28 +294,13 @@ impl ExecRegistry {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let _operation = self.cleanup_operation.lock();
         let sessions = std::mem::take(&mut *self.sessions.lock());
-        let mut pending = HashMap::new();
-        let mut error = None;
-        for (id, mut session) in sessions {
-            drop(session.child.stdin.take());
-            let result = session.group.try_settle(&self.settlement).and_then(|()| {
-                #[cfg(not(unix))]
-                let _ = session.child.kill();
-                finish_session(&mut session).map(|_| ())
-            });
-            if let Err(e) = result {
-                pending.insert(id, session);
-                error = Some(e);
+        let mut result = Ok(());
+        for session in sessions.into_values() {
+            if let Err(error) = self.stop_session(session) {
+                result = Err(error);
             }
         }
-        self.sessions.lock().extend(pending);
-        if let Some(error) = error {
-            self.settlement.record_unknown(error.clone());
-            Err(error)
-        } else {
-            self.settlement.clear();
-            Ok(())
-        }
+        result
     }
 
     pub fn write_stdin(&self, process_id: &str, data: &[u8]) -> Result<usize, String> {
@@ -327,6 +327,22 @@ impl ExecRegistry {
     }
 
     pub fn wait_timeout(&self, process_id: &str, timeout: Duration) -> Result<ExecOutput, String> {
+        let start = Instant::now();
+        self.wait_until(process_id, || {
+            (start.elapsed() >= timeout).then(|| {
+                format!(
+                    "exec wait timed out after {}s; process group stopped",
+                    timeout.as_secs()
+                )
+            })
+        })
+    }
+
+    pub(crate) fn wait_until(
+        &self,
+        process_id: &str,
+        stop_reason: impl Fn() -> Option<String>,
+    ) -> Result<ExecOutput, String> {
         let _operation = self.cleanup_operation.lock();
         let mut session = self
             .sessions
@@ -335,12 +351,8 @@ impl ExecRegistry {
             .ok_or_else(|| format!("unknown process_id {process_id}"))?;
         // Close stdin so readers like `cat`/`python` don't wait forever for EOF.
         drop(session.child.stdin.take());
-        let result = finish_session_timeout(&mut session, timeout, &self.settlement);
-        if let Err(error) = &result {
-            self.settlement.record_unknown(error.clone());
-            self.sessions.lock().insert(process_id.into(), session);
-        }
-        result
+        let result = finish_session_until(&mut session, stop_reason, &self.settlement);
+        self.retain_if_unsettled(session, result)
     }
 
     pub fn kill(&self, process_id: &str) -> Result<ExecOutput, String> {
@@ -350,34 +362,67 @@ impl ExecRegistry {
 
     fn kill_if_present(&self, process_id: &str) -> Result<Option<ExecOutput>, String> {
         let _operation = self.cleanup_operation.lock();
-        let Some(mut session) = self.sessions.lock().remove(process_id) else {
+        let Some(session) = self.sessions.lock().remove(process_id) else {
             return Ok(None);
         };
+        self.stop_session(session).map(Some)
+    }
+
+    fn stop_session(&self, mut session: ExecSession) -> Result<ExecOutput, String> {
         drop(session.child.stdin.take());
         let result = session.group.try_settle(&self.settlement).and_then(|()| {
             #[cfg(not(unix))]
             let _ = session.child.kill();
             finish_session(&mut session)
         });
+        self.retain_if_unsettled(session, result)
+    }
+
+    fn retain_if_unsettled(
+        &self,
+        session: ExecSession,
+        result: Result<ExecOutput, String>,
+    ) -> Result<ExecOutput, String> {
         if let Err(error) = &result {
-            self.settlement.record_unknown(error.clone());
-            self.sessions.lock().insert(process_id.into(), session);
+            self.settlement
+                .record_exec_unknown(&session.process_id, error);
+            self.sessions
+                .lock()
+                .insert(session.process_id.clone(), session);
+        } else {
+            self.settlement
+                .exec_errors
+                .lock()
+                .remove(&session.process_id);
         }
-        result.map(Some)
+        result
     }
 }
 
-type SettlementUnknownCallback = Arc<dyn Fn() + Send + Sync>;
+type SettlementUnknownCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type BashInspectionHandler = (Arc<[Duration]>, Arc<dyn Fn(String) + Send + Sync>);
 #[cfg(test)]
 type SettlementInspector = Arc<dyn Fn(u32) -> Result<bool, String> + Send + Sync>;
+
+#[cfg(feature = "builtin-tools")]
+struct BashFailure {
+    pid: u32,
+    error: String,
+    retry: Option<Arc<tokio::sync::Notify>>,
+}
 
 /// Process cleanup observation shared by an Agent and its worker handle.
 /// An error means settlement is unknown. Explicit retries never repeat a signal attempt.
 #[derive(Default)]
 pub struct ProcessSettlementControl {
-    error: Mutex<Option<String>>,
-    retry: tokio::sync::Notify,
+    owner_error: Mutex<Option<String>>,
+    exec_retry: tokio::sync::Notify,
     on_unknown: Mutex<Option<SettlementUnknownCallback>>,
+    pub(crate) bash_inspection_handler: Mutex<Option<BashInspectionHandler>>,
+    // A sibling finishing must not clear another command's explicit recovery gate.
+    exec_errors: Mutex<HashMap<String, String>>,
+    #[cfg(feature = "builtin-tools")]
+    bash_errors: Mutex<Vec<BashFailure>>,
     #[cfg(test)]
     inspector: Mutex<Option<SettlementInspector>>,
     #[cfg(test)]
@@ -385,31 +430,98 @@ pub struct ProcessSettlementControl {
 }
 
 impl ProcessSettlementControl {
+    /// Opt subsequent bash commands into one local inspection retry. If still
+    /// uncertain, call the handler once with a redacted error and await `retry()`.
+    /// Delegated workers inherit the handler, but each owns its cleanup and retry.
+    /// The handler runs inline and should not block.
+    pub fn set_bash_inspection_retry_handler(
+        &self,
+        callback: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        self.set_bash_inspection_backoff(&[Duration::ZERO], callback);
+    }
+
+    /// Retry failed inspections of the same owned process group, never the command.
+    /// Each bash command (including delegated ones) gets its own delay sequence.
+    /// On exhaustion, report the redacted error once inline and wait for `retry()`.
+    pub fn set_bash_inspection_backoff(
+        &self,
+        delays: &[Duration],
+        callback: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        *self.bash_inspection_handler.lock() = Some((delays.into(), Arc::new(callback)));
+    }
+
     pub fn error(&self) -> Option<String> {
-        self.error.lock().clone()
+        if let Some(error) = self.owner_error.lock().clone() {
+            return Some(error);
+        }
+        #[cfg(feature = "builtin-tools")]
+        if let Some(failure) = self.bash_errors.lock().first() {
+            return Some(failure.error.clone());
+        }
+        self.exec_errors.lock().values().next().cloned()
     }
     pub fn retry(&self) {
-        if self.error.lock().is_some() {
-            self.retry.notify_one();
+        // Keep the error visible during reinspection, but consume its wakeup once.
+        #[cfg(feature = "builtin-tools")]
+        if let Some(retry) = self
+            .bash_errors
+            .lock()
+            .iter_mut()
+            .find_map(|f| f.retry.take())
+        {
+            retry.notify_one();
+            return;
+        }
+        if !self.exec_errors.lock().is_empty() {
+            self.exec_retry.notify_one();
         }
     }
-    pub(crate) fn record_unknown(&self, error: String) {
-        let callback = self.on_unknown.lock().clone();
-        if let Some(callback) = callback {
-            callback();
-        }
+    fn prepare_error(&self, error: &str) -> String {
         // Publish uncertainty only after the worker is Stopping. A concurrent
         // snapshot may see Stopping without details, never Running with unknown cleanup.
-        *self.error.lock() = Some(crate::secrets::Redactor::new().redact(&error));
+        let error = crate::secrets::Redactor::new().redact(error);
+        let callback = self.on_unknown.lock().clone();
+        if let Some(callback) = callback {
+            callback(&error);
+        }
+        error
     }
-    pub(crate) fn clear(&self) {
-        *self.error.lock() = None;
+    pub(crate) fn record_unknown(&self, error: String) {
+        let error = self.prepare_error(&error);
+        *self.owner_error.lock() = Some(error);
     }
-    pub(crate) fn on_unknown(&self, callback: impl Fn() + Send + Sync + 'static) {
+    fn record_exec_unknown(&self, id: &str, error: &str) {
+        let error = self.prepare_error(error);
+        self.exec_errors.lock().insert(id.to_owned(), error);
+    }
+    #[cfg(feature = "builtin-tools")]
+    pub(super) fn record_bash_unknown(
+        &self,
+        pid: u32,
+        error: &str,
+    ) -> (String, tokio::sync::futures::OwnedNotified) {
+        let error = self.prepare_error(error);
+        let retry = Arc::new(tokio::sync::Notify::new());
+        let mut failures = self.bash_errors.lock();
+        failures.retain(|f| f.pid != pid);
+        failures.push(BashFailure {
+            pid,
+            error: error.clone(),
+            retry: Some(retry.clone()),
+        });
+        (error, retry.notified_owned())
+    }
+    #[cfg(feature = "builtin-tools")]
+    pub(super) fn bash_reaped(&self, pid: u32) {
+        self.bash_errors.lock().retain(|f| f.pid != pid);
+    }
+    pub(crate) fn on_unknown(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
         *self.on_unknown.lock() = Some(Arc::new(callback));
     }
     pub(crate) fn retry_notice(&self) -> tokio::sync::futures::Notified<'_> {
-        self.retry.notified()
+        self.exec_retry.notified()
     }
     #[cfg(test)]
     pub(crate) fn set_inspector(
@@ -449,6 +561,17 @@ impl OwnedProcessGroup {
         }
         #[cfg(unix)]
         {
+            // A live direct child rules out settlement even after both pipes
+            // close. On exit or an inconclusive poll, still check descendants.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(pid) = i32::try_from(self.pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                if child_exited(pid) == Ok(false) {
+                    return Ok(false);
+                }
+            }
             #[cfg(test)]
             let injected = control.inspector.lock().clone();
             #[cfg(test)]
@@ -521,9 +644,21 @@ impl OwnedProcessGroup {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited(pid: rustix::process::Pid) -> rustix::io::Result<bool> {
+    use rustix::process::{waitid, WaitId, WaitIdOptions};
+
+    // NOWAIT keeps the PID reserved until we have checked the whole group.
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map(|status| status.is_some())
+}
+
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn owned_group(pid: u32) -> Result<rustix::process::Pid, String> {
-    use rustix::process::{self, Pid, WaitId, WaitIdOptions};
+    use rustix::process::{self, Pid};
 
     // kill(-1, ...) is a broadcast. Never truncate, target our own group,
     // or release the direct child's PID while checking ownership.
@@ -535,22 +670,48 @@ fn owned_group(pid: u32) -> Result<rustix::process::Pid, String> {
     if group == process::getpgrp() || process::getpgid(Some(group)) != Ok(group) {
         return Err("process group leader not confirmed".into());
     }
-    process::waitid(
-        WaitId::Pid(group),
-        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-    )
-    .map_err(|e| format!("process group ownership not confirmed: {e}"))?;
+    child_exited(group).map_err(|e| format!("process group ownership not confirmed: {e}"))?;
     Ok(group)
 }
 
 #[cfg(unix)]
 fn inspect_process_group(pid: u32, timeout: Duration) -> Result<bool, String> {
+    let ps =
+        |limit| bounded_control_command("/bin/ps", &["-e", "-o", "pgid=", "-o", "stat="], limit);
     #[cfg(target_os = "linux")]
-    if matches!(std::path::Path::new("/bin/ps").try_exists(), Ok(false)) {
-        return inspect_proc_group(std::path::Path::new("/proc"), pid, timeout)
-            .map_err(|e| format!("process group inspection via /proc failed: {e}"));
+    {
+        let root = std::path::Path::new("/proc");
+        if matches!(std::path::Path::new("/bin/ps").try_exists(), Ok(false)) {
+            return inspect_proc_group(root, pid, timeout)
+                .map_err(|e| format!("process group inspection via /proc failed: {e}"));
+        }
+        // Reserve half the observation budget for an independent, in-process scan.
+        inspect_linux_group(root, pid, timeout / 2, ps(timeout / 2))
     }
-    let bytes = bounded_control_command("/bin/ps", &["-e", "-o", "pgid=", "-o", "stat="], timeout)?;
+    #[cfg(not(target_os = "linux"))]
+    process_group_from_ps(pid, ps(timeout).map_err(|e| e.to_string())?)
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn inspect_linux_group(
+    root: &std::path::Path,
+    pid: u32,
+    timeout: Duration,
+    output: Result<Vec<u8>, InspectionError>,
+) -> Result<bool, String> {
+    match output {
+        Ok(bytes) => process_group_from_ps(pid, bytes),
+        Err(e @ (InspectionError::TimedOut | InspectionError::Failed(_))) => {
+            inspect_proc_group(root, pid, timeout).map_err(|fallback| {
+                format!("{e}; process group inspection via /proc failed: {fallback}")
+            })
+        }
+        Err(InspectionError::Io(e)) => Err(e.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn process_group_from_ps(pid: u32, bytes: Vec<u8>) -> Result<bool, String> {
     let table = String::from_utf8(bytes)
         .map_err(|_| "process inspection returned invalid text".to_string())?;
     process_group_stopped(pid, &table)
@@ -680,22 +841,34 @@ fn process_group_stopped(pid: u32, table: &str) -> Result<bool, String> {
 }
 
 #[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+enum InspectionError {
+    #[error("process inspection command timed out")]
+    TimedOut,
+    #[error("process inspection command failed: {0}")]
+    Failed(std::process::ExitStatus),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+#[cfg(unix)]
 fn bounded_control_command(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, InspectionError> {
+    use std::io::Error;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("process inspection command unavailable: {e}"))?;
+        .map_err(|e| Error::other(format!("process inspection command unavailable: {e}")))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or("process inspection output unavailable")?;
+        .ok_or_else(|| Error::other("process inspection output unavailable"))?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout
@@ -711,24 +884,25 @@ fn bounded_control_command(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err("process inspection command timed out".to_string());
+                break Err(InspectionError::TimedOut);
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("process inspection wait failed: {e}"));
+                break Err(Error::other(format!("process inspection wait failed: {e}")).into());
             }
         }
     };
     let bytes = reader
         .join()
-        .map_err(|_| "process inspection reader failed")?
-        .map_err(|e| format!("process inspection read failed: {e}"))?;
-    if !status?.success() {
-        return Err("process inspection command failed".into());
-    }
+        .map_err(|_| Error::other("process inspection reader failed"))?
+        .map_err(|e| Error::other(format!("process inspection read failed: {e}")))?;
     if bytes.len() > 1024 * 1024 {
-        return Err("process inspection output exceeded limit".into());
+        return Err(Error::other("process inspection output exceeded limit").into());
+    }
+    let status = status?;
+    if !status.success() {
+        return Err(InspectionError::Failed(status));
     }
     Ok(bytes)
 }
@@ -777,30 +951,36 @@ fn finish_session(session: &mut ExecSession) -> Result<ExecOutput, String> {
     collect_output(session, status.code())
 }
 
-fn finish_session_timeout(
+fn finish_session_until(
     session: &mut ExecSession,
-    timeout: Duration,
+    stop_reason: impl Fn() -> Option<String>,
     control: &ProcessSettlementControl,
 ) -> Result<ExecOutput, String> {
-    let deadline = Instant::now() + timeout;
+    #[cfg(not(unix))]
+    let _ = control;
     loop {
-        if Instant::now() >= deadline {
+        if let Some(reason) = stop_reason() {
+            #[cfg(unix)]
             session.group.try_settle(control)?;
+            #[cfg(not(unix))]
+            session.child.kill().map_err(|err| err.to_string())?;
             let mut output = finish_session(session)?;
             output.exit_code = None;
             if !output.stderr.is_empty() {
                 output.stderr.push('\n');
             }
-            output.stderr.push_str(&format!(
-                "exec wait timed out after {}s; process group stopped",
-                timeout.as_secs()
-            ));
+            output.stderr.push_str(&reason);
             return Ok(output);
         }
-        // try_wait() would reap the shell before live descendants were known
-        // stopped. Observe the whole owned group first, including normal exit.
-        if session.group.observe(control, Duration::from_millis(500))? && readers_finished(session)
-        {
+        #[cfg(unix)]
+        let stopped = session.group.observe(control, Duration::from_millis(500))?;
+        #[cfg(not(unix))]
+        let stopped = session
+            .child
+            .try_wait()
+            .map_err(|err| err.to_string())?
+            .is_some();
+        if stopped && readers_finished(session) {
             return finish_session(session);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -853,7 +1033,16 @@ fn execute_exec(ctx: Arc<ToolContext>, args: String) -> ToolResult {
                 return ToolResult::err("exec", "program required");
             };
             let spawn_args = parse_args(&args);
-            match registry.spawn(&program, &spawn_args) {
+            let verification = ctx
+                .subagent_authority
+                .as_ref()
+                .and_then(|a| a.verification_workspace.as_ref());
+            match registry.spawn_in(
+                &program,
+                &spawn_args,
+                Some(&ctx.workspace_root),
+                verification,
+            ) {
                 Ok(proc) => {
                     push_lifecycle(
                         &ctx,
@@ -1039,18 +1228,34 @@ mod tests {
         fs::create_dir(root.join(pid.to_string())).unwrap();
         let mounts = root.join("self/mounts");
         fs::write(&mounts, "proc /proc proc rw 0 0\n").unwrap();
-        let inspect = || inspect_proc_group(root, pid, Duration::from_millis(100));
+        let from_ps = |output| inspect_linux_group(root, pid, Duration::from_millis(100), output);
+        let inspect = || from_ps(Err(InspectionError::TimedOut));
         let record =
             |n, group, state| format!("{n} (sh) {state} 1 {group} {}1 0\n", "0 ".repeat(14));
         assert!(inspect().is_err());
         fs::write(root.join("self/stat"), record(pid, pid, 'Z')).unwrap();
         assert!(inspect().unwrap());
+        // A visible zombie cannot override a live ps result or unrelated helper failure.
+        assert!(!from_ps(Ok(format!("{pid} R\n").into_bytes())).unwrap());
+        assert!(from_ps(Ok(b"malformed".to_vec())).is_err());
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(from_ps(Err(denied.into())).is_err());
+        let inspector = |command| {
+            from_ps(bounded_control_command(
+                "/bin/sh",
+                &["-c", command],
+                Duration::from_secs(2),
+            ))
+        };
+        assert!(inspector("exit 7").unwrap());
+        assert!(inspector("kill -KILL $$").unwrap());
         let member = root.join(child.to_string());
         fs::create_dir(&member).unwrap();
         assert!(inspect_proc_group(root, pid, Duration::from_millis(5)).is_err());
         let stat = member.join("stat");
         fs::write(&stat, record(child, pid, 'S')).unwrap();
         assert!(!inspect().unwrap());
+        assert!(!inspector("echo '1 Z'; exit 7").unwrap());
         fs::write(&stat, record(child, child, 'R')).unwrap();
         assert!(inspect().unwrap());
         fs::write(&stat, "malformed").unwrap();
@@ -1059,6 +1264,7 @@ mod tests {
         assert!(inspect().unwrap());
         fs::write(&mounts, "proc /proc proc rw,hidepid=2 0 0\n").unwrap();
         assert!(inspect().is_err());
+        assert!(inspector("exit 7").is_err());
     }
 
     #[cfg(unix)]
@@ -1083,6 +1289,69 @@ mod tests {
             assert!(output.exit_code.is_none());
             assert!(registry.sessions.lock().is_empty());
         }
+    }
+
+    #[cfg(all(feature = "providers", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn quality_gate_cleanup_survives_dropping_prompt_during_retry() {
+        use crate::agent::{Agent, QualityGateConfig};
+        use crate::cassette::{CassetteTurn, ReplayProvider};
+        use crate::provider::Message;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_provider(Arc::new(ReplayProvider::new(vec![CassetteTurn {
+            messages: vec![Message::user("go")],
+            response: "finished".into(),
+            tool_calls: vec![],
+        }])));
+        agent.set_quality_gate(QualityGateConfig::new(
+            "sleep 15 >/dev/null 2>&1 & echo $$ $! >> runs; exit 0",
+        ));
+        let control = agent.exec.settlement_control();
+        let first = AtomicBool::new(true);
+        control.set_inspector(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                Err("gate inspection failed".into())
+            } else {
+                Err("gate cleanup pending".into())
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut turn = Box::pin(agent.prompt("go"));
+            tokio::select! {
+                biased;
+                result = &mut turn => panic!("gate abandoned cleanup: {result:?}"),
+                _ = async {
+                    while control.error().as_deref() != Some("gate cleanup pending") {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            drop(turn);
+            assert_eq!(
+                agent.process_settlement_error().as_deref(),
+                Some("gate cleanup pending")
+            );
+            *control.inspector.lock() = None;
+            agent.retry_process_settlement();
+            while agent.process_settlement_error().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gate cleanup did not settle after dropping the prompt and retrying");
+
+        assert_eq!(control.signal_count(), 1);
+        let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1, "cleanup reran the gate");
+        let (leader, descendant) = runs.trim().split_once(' ').unwrap();
+        let leader = rustix::process::Pid::from_raw(leader.parse().unwrap()).unwrap();
+        assert_eq!(child_exited(leader), Err(rustix::io::Errno::CHILD));
+        assert_process_stopped(descendant.parse().unwrap());
     }
 
     #[cfg(all(unix, feature = "script"))]
@@ -1248,7 +1517,9 @@ mod tests {
     #[test]
     fn inspection_commands_time_out_and_unavailable_commands_are_unknown() {
         let start = Instant::now();
-        assert!(bounded_control_command("/bin/sleep", &["10"], Duration::from_millis(20)).is_err());
+        let error =
+            bounded_control_command("/bin/sleep", &["10"], Duration::from_millis(20)).unwrap_err();
+        assert!(matches!(error, InspectionError::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(bounded_control_command(
             "/nonexistent-rx4-inspector",
@@ -1329,6 +1600,34 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_resolves_relative_paths_in_the_callers_workspace() {
+        let lead = tempfile::tempdir().unwrap();
+        let worker = tempfile::tempdir().unwrap();
+        std::fs::write(lead.path().join("marker"), "lead").unwrap();
+        std::fs::write(worker.path().join("marker"), "worker").unwrap();
+
+        let mut agent = crate::agent::Agent::new();
+        agent.set_workspace_root(lead.path());
+        let mut ctx = ToolContext::new(worker.path());
+        ctx.exec = Some(Arc::clone(&agent.exec));
+        let spawned = exec_tool(
+            Arc::new(ctx),
+            r#"{"action":"spawn","program":"cat","args":["marker"]}"#.into(),
+        )
+        .await;
+        assert!(!spawned.is_error, "{}", spawned.content);
+        let child: ExecProcess = serde_json::from_str(&spawned.content).unwrap();
+        let direct = agent.spawn_exec("cat", &["marker".into()]).unwrap();
+        let child = agent.wait_exec(&child.process_id).unwrap();
+        let direct = agent.wait_exec(&direct.process_id).unwrap();
+        assert_eq!(
+            (child.stdout.as_str(), direct.stdout.as_str()),
+            ("worker", "lead")
+        );
+    }
+
     #[test]
     fn process_id_and_write_stdin() {
         let registry = Arc::new(ExecRegistry::new());
@@ -1374,6 +1673,53 @@ mod tests {
             .expect("wait");
         assert_eq!(output.exit_code, Some(0));
         assert_eq!(output.stdout, "ok\n");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn wait_survives_inspector_unavailability_while_the_child_runs() {
+        let registry = Arc::new(ExecRegistry::new());
+        let workspace = tempfile::tempdir().unwrap();
+        let done = workspace.path().join("done");
+        let command = format!(
+            "exec >/dev/null 2>&1; sleep 0.2; touch '{}'; exit 7",
+            done.display()
+        );
+        registry.settlement.set_inspector(move |pid| {
+            if !done.exists() {
+                return Err("process inspection command timed out".into());
+            }
+            inspect_process_group(pid, Duration::from_millis(500))
+        });
+        let process = registry.spawn("/bin/sh", &["-c".into(), command]).unwrap();
+        let result = registry.wait_timeout(&process.process_id, Duration::from_secs(3));
+        *registry.settlement.inspector.lock() = None;
+        registry.shutdown().unwrap();
+        assert_eq!(result.unwrap().exit_code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retrying_an_exec_clears_only_its_own_settlement_error() {
+        let agent = crate::agent::Agent::new();
+        let first = agent
+            .spawn_exec("/bin/sh", &["-c".into(), "exit 7".into()])
+            .unwrap();
+        let second = agent.spawn_exec("sleep", &["60".into()]).unwrap();
+        let control = agent.exec.settlement_control();
+        control.set_inspector(|pid| Err(format!("inspection unavailable for {pid}")));
+        let first_error = agent.wait_exec(&first.process_id).unwrap_err();
+        agent.kill_exec(&second.process_id).unwrap_err();
+        *control.inspector.lock() = None;
+
+        agent.kill_exec(&second.process_id).unwrap();
+        let pending = agent.process_settlement_error();
+        let output = agent.wait_exec(&first.process_id).unwrap();
+        assert_eq!(output.exit_code, Some(7));
+        assert_eq!(
+            (pending, agent.process_settlement_error()),
+            (Some(first_error), None)
+        );
     }
 
     #[test]
