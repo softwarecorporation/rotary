@@ -3605,10 +3605,11 @@ impl Agent {
             Arc::clone(&ctx.process_settlement),
         ));
         let gate = Arc::clone(&exec);
-        let cancellation = ctx.cancellation.clone();
+        let stop = cancellation_token::CancellationTokenSource::with_parent(&ctx.cancellation);
+        let _cancel_on_drop = stop.cancel_defer();
         // Keep the wait owned until the shell, its descendants and both pipe readers settle.
-        let output = tokio::task::spawn_blocking(move || {
-            if cancellation.is_canceled() {
+        let run = move || {
+            if stop.is_canceled() {
                 return Ok((None, "quality gate cancelled".into()));
             }
             let child = match gate.spawn_in("sh", &["-lc".into(), command], Some(&root), None) {
@@ -3616,36 +3617,40 @@ impl Agent {
                 Err(error) => return Ok((None, error)),
             };
             gate.wait_until(&child.process_id, || {
-                cancellation
-                    .is_canceled()
-                    .then(|| "quality gate cancelled".into())
+                stop.is_canceled().then(|| "quality gate cancelled".into())
             })
             .map(|result| (result.exit_code, result.stdout + &result.stderr))
             .map_err(|error| (child.process_id, error))
+        };
+        // Dropping prompt cancels the command but only detaches this task. It still
+        // owns the private registry and listens for the agent's settlement retries.
+        let result = tokio::spawn(async move {
+            let (id, error) = match tokio::task::spawn_blocking(run).await {
+                Ok(Ok(output)) => return Ok(output),
+                Ok(Err(failure)) => failure,
+                Err(join) => return Err(AgentError::Tool(join.to_string())),
+            };
+            // wait_until retained this child. Retry only its cleanup, never its command.
+            let control = exec.settlement_control();
+            loop {
+                let retry = control.retry_notice();
+                tokio::pin!(retry);
+                retry.as_mut().enable();
+                let registry = Arc::clone(&exec);
+                let child = id.clone();
+                match tokio::task::spawn_blocking(move || registry.kill(&child)).await {
+                    Ok(Ok(_)) => break,
+                    Ok(Err(_)) => retry.await,
+                    Err(join) => {
+                        control.record_unknown(format!("gate cleanup ownership lost: {join}"));
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+            Err(AgentError::Tool(error))
         })
         .await
         .map_err(|error| AgentError::Tool(error.to_string()))?;
-        let result = match output {
-            Ok(output) => Ok(output),
-            Err((id, error)) => {
-                // wait_until retained this child. Retry only its cleanup, never its command.
-                loop {
-                    let retry = ctx.process_settlement.retry_notice();
-                    let registry = Arc::clone(&exec);
-                    let child = id.clone();
-                    match tokio::task::spawn_blocking(move || registry.kill(&child)).await {
-                        Ok(Ok(_)) => break,
-                        Ok(Err(_)) => retry.await,
-                        Err(join) => {
-                            ctx.process_settlement
-                                .record_unknown(format!("gate cleanup ownership lost: {join}"));
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                }
-                Err(AgentError::Tool(error))
-            }
-        };
         if ctx.cancellation.is_canceled() {
             return Err(AgentError::Cancelled);
         }

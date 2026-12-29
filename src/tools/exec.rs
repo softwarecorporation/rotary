@@ -1291,6 +1291,69 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "providers", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn quality_gate_cleanup_survives_dropping_prompt_during_retry() {
+        use crate::agent::{Agent, QualityGateConfig};
+        use crate::cassette::{CassetteTurn, ReplayProvider};
+        use crate::provider::Message;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_provider(Arc::new(ReplayProvider::new(vec![CassetteTurn {
+            messages: vec![Message::user("go")],
+            response: "finished".into(),
+            tool_calls: vec![],
+        }])));
+        agent.set_quality_gate(QualityGateConfig::new(
+            "sleep 15 >/dev/null 2>&1 & echo $$ $! >> runs; exit 0",
+        ));
+        let control = agent.exec.settlement_control();
+        let first = AtomicBool::new(true);
+        control.set_inspector(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                Err("gate inspection failed".into())
+            } else {
+                Err("gate cleanup pending".into())
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut turn = Box::pin(agent.prompt("go"));
+            tokio::select! {
+                biased;
+                result = &mut turn => panic!("gate abandoned cleanup: {result:?}"),
+                _ = async {
+                    while control.error().as_deref() != Some("gate cleanup pending") {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            drop(turn);
+            assert_eq!(
+                agent.process_settlement_error().as_deref(),
+                Some("gate cleanup pending")
+            );
+            *control.inspector.lock() = None;
+            agent.retry_process_settlement();
+            while agent.process_settlement_error().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gate cleanup did not settle after dropping the prompt and retrying");
+
+        assert_eq!(control.signal_count(), 1);
+        let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1, "cleanup reran the gate");
+        let (leader, descendant) = runs.trim().split_once(' ').unwrap();
+        let leader = rustix::process::Pid::from_raw(leader.parse().unwrap()).unwrap();
+        assert_eq!(child_exited(leader), Err(rustix::io::Errno::CHILD));
+        assert_process_stopped(descendant.parse().unwrap());
+    }
+
     #[cfg(all(unix, feature = "script"))]
     #[tokio::test(flavor = "current_thread")]
     async fn script_supervisor_unknown_cleanup_waits_for_explicit_retry() {
