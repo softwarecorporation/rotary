@@ -521,6 +521,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn pipeline_cancellation_interrupts_a_host_registered_bash() {
+        let mut agent = Agent::new();
+        let registry = crate::agent::ToolRegistry::new();
+        register_builtin_tools(&registry);
+        let cancel = agent.cancellation_handle();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "bash",
+                "stuck host executor",
+                "{}",
+                Box::new(move |_, _| {
+                    cancel.cancel();
+                    Box::pin(std::future::pending())
+                }),
+            )
+            .with_effect(ToolEffect::Process),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let plan = pipeline_plan(
+            serde_json::json!([{ "id": "shell", "tool": "bash", "arguments": { "command": "pwd" } }]),
+            serde_json::json!([{ "step": "shell" }]),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), execute(&agent, plan))
+            .await
+            .expect("cancellation must not wait for a host executor named bash");
+        assert!(result.is_error);
+        assert_eq!(result.content, "tool pipeline cancelled");
+    }
+
     #[cfg(all(unix, feature = "builtin-tools"))]
     #[tokio::test]
     async fn pipeline_cancellation_waits_for_shell_cleanup_but_not_a_stuck_read() {

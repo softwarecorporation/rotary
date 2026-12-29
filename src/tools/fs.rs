@@ -17,6 +17,8 @@ use tokio::process::Command;
 tokio::task_local! {
     // Tokio filesystem calls keep running on the blocking pool if their waiter is dropped.
     pub(crate) static FILE_WRITE_STARTED: std::cell::Cell<bool>;
+    // Only a spawned builtin shell owns a process group that must be reaped.
+    pub(crate) static SHELL_RUNNING: std::cell::Cell<bool>;
 }
 
 fn hashline_display_path(ctx: &ToolContext, full: &std::path::Path, requested: &str) -> String {
@@ -618,8 +620,10 @@ async fn run_bash_with_retry(
         #[cfg(unix)]
         cmd.process_group(0);
         let child = cmd.spawn().map_err(|e| format!("failed to execute: {e}"))?;
-        let (stdout_buf, stderr_buf, exit_code) =
-            wait_and_drain(ctx.clone(), child, timeout).await?;
+        let _ = SHELL_RUNNING.try_with(|running| running.set(true));
+        let output = wait_and_drain(ctx.clone(), child, timeout).await;
+        let _ = SHELL_RUNNING.try_with(|running| running.set(false));
+        let (stdout_buf, stderr_buf, exit_code) = output?;
         if ctx.os_sandbox.is_some() && is_sandbox_signal_flake(&stdout_buf, &stderr_buf, exit_code)
         {
             last_flake = Some(exit_code);

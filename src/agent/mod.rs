@@ -50,6 +50,7 @@ use crate::permissions::{
 };
 use crate::provider::{Message, Provider, Role};
 use crate::todo::{TodoConfig, TodoState};
+use crate::tools::fs::{FILE_WRITE_STARTED, SHELL_RUNNING};
 use moka::future::Cache;
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -2854,12 +2855,10 @@ impl Agent {
                 let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
-                // Even a read-like Bash call must reap its own process group.
-                let interruptible = (in_pipeline || hedging && hedgeable[idx])
-                    && normalize_tool_name(&call.name) != "bash";
+                let interruptible = in_pipeline || hedging && hedgeable[idx];
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
-                let handle = tokio::spawn(async move {
+                let task = async move {
                     #[cfg(feature = "script")]
                     let _script_dispatch = script_dispatch;
                     let run = Agent::run_tool_call(
@@ -2881,11 +2880,12 @@ impl Agent {
                         discovery_scope,
                     );
                     let result = if interruptible {
-                        let run =
-                            crate::tools::fs::FILE_WRITE_STARTED.scope(Default::default(), run);
+                        let run = FILE_WRITE_STARTED.scope(Default::default(), run);
                         tokio::pin!(run);
                         match ctx.cancellation.run(&mut run).await {
                             Ok(result) => result,
+                            // Even a read-like Bash call must reap its own process group.
+                            Err(_) if SHELL_RUNNING.with(std::cell::Cell::get) => run.await,
                             Err(_) => {
                                 if matches!(effect, ToolEffect::Write | ToolEffect::Process) {
                                     tool_cache.invalidate_all();
@@ -2910,7 +2910,8 @@ impl Agent {
                     };
                     drop(mutation);
                     let _ = tx.send((task_call, result)).await;
-                });
+                };
+                let handle = tokio::spawn(SHELL_RUNNING.scope(Default::default(), task));
                 tasks.push(BatchTask {
                     idx,
                     call,
