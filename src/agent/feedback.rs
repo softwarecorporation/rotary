@@ -3,8 +3,9 @@ use super::{Agent, Event, ToolContext, ToolEffect, ToolResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const MAX_FILES: usize = 4;
@@ -200,7 +201,7 @@ fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
 
 #[cfg(feature = "builtin-tools")]
 fn go_tests_skipped(output: &str) -> bool {
-    if output.len() > MAX_BYTES || !output.contains("no test") {
+    if !output.contains("no test") {
         return false;
     }
     let mut empty_package = false;
@@ -468,20 +469,26 @@ impl Summary {
 
 /// Shared by a delegation tree only while its agents use the same checkout.
 pub(crate) struct Workspace {
-    root: PathBuf,
+    roots: Arc<Mutex<HashMap<PathBuf, Weak<Self>>>>,
     changes: Mutex<Changes>,
 }
 
 impl Workspace {
     pub(super) fn for_root(root: &Path, previous: Option<&Arc<Self>>) -> Arc<Self> {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-        if let Some(shared) = previous.filter(|workspace| workspace.root == root) {
-            return Arc::clone(shared);
+        // A worker may still be writing to a checkout the lead left and revisited.
+        let roots = previous.map(|w| Arc::clone(&w.roots)).unwrap_or_default();
+        let mut live = roots.lock();
+        if let Some(shared) = live.get(&root).and_then(Weak::upgrade) {
+            return shared;
         }
-        Arc::new(Self {
-            root,
+        live.retain(|_, workspace| workspace.strong_count() != 0);
+        let workspace = Arc::new(Self {
+            roots: Arc::clone(&roots),
             changes: Mutex::default(),
-        })
+        });
+        live.insert(root, Arc::downgrade(&workspace));
+        workspace
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> Mutation {
@@ -919,8 +926,10 @@ mod tests {
         let passed = "ok  \texample.org/cli\t0.071s";
         let warning = "testing: warning: no tests to run\nPASS";
         let output = |line: &str| json!({"Action":"output", "Output":format!("{line}\n")});
+        let large = format!("{empty}\n").repeat(MAX_BYTES / empty.len() + 1);
         for (command, text) in [
             ("go test ./lib", empty.to_owned()),
+            ("go test ./...", large.clone()),
             ("go test -run Missing ./...", format!("{filtered}\n{empty}")),
             ("go test -run Missing", format!("{warning}\n{passed}")),
             ("go test -json ./lib", output(empty).to_string()),
@@ -930,6 +939,7 @@ mod tests {
         }
         for text in [
             format!("{empty}\n{passed}"),
+            format!("{large}{passed}"),
             format!("{warning}\n{filtered}\n{passed}"),
             format!("{}\n{}", output(passed), output(empty)),
         ] {
@@ -1064,6 +1074,9 @@ mod tests {
         std::os::unix::fs::symlink(root.path(), &alias).unwrap();
         shared.set_workspace_root(alias);
         let separate = worker(&isolated);
+        // The original worker remains live while the host leaves and returns.
+        lead.set_workspace_root(&isolated);
+        lead.set_workspace_root(root.path());
         let write = [call("w", "write", json!({"path":"changed","content":"x"}))];
         let ctx = Arc::new(lead.tool_context());
         lead.execute_tools_sync(&check, &ctx, None).await;

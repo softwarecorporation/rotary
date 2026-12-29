@@ -2477,11 +2477,13 @@ impl Agent {
                         turn: iteration,
                     };
                     self.emit(Event::PlanProposed(proposal.clone()));
-                    let decision = gate.approve_plan(&proposal).await;
-                    self.emit(Event::PlanDecided {
-                        decision: decision.clone(),
-                    });
-                    if !matches!(decision, PlanDecision::Approve) {
+                    let decision = ctx.cancellation.run(gate.approve_plan(&proposal)).await;
+                    if let Ok(decision) = &decision {
+                        self.emit(Event::PlanDecided {
+                            decision: decision.clone(),
+                        });
+                    }
+                    if !matches!(decision, Ok(PlanDecision::Approve)) {
                         for call in &tool_calls {
                             let result = ToolResult::err(
                                 &call.id,
@@ -2491,7 +2493,7 @@ impl Agent {
                             self.emit(Event::ToolExecutionEnd(result));
                         }
                     }
-                    match decision {
+                    match decision.map_err(|_| AgentError::Cancelled)? {
                         PlanDecision::Approve => {
                             plan_approved = true;
                             self.wipe_recorded_planning_tokens();
@@ -6290,6 +6292,29 @@ mod tests {
         async fn approve_plan(&self, _proposal: &PlanProposal) -> PlanDecision {
             self.0.clone()
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn duration_budget_cancels_an_unanswered_plan() {
+        let (mut agent, tool_runs, _) = looping_agent(1);
+        let (gate, mut proposals) = crate::permissions::ChannelPlanApprover::pair();
+        agent.set_plan_approver(Arc::new(gate));
+        agent.set_budget(AgentBudget {
+            max_duration_seconds: Some(1),
+            ..Default::default()
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), agent.prompt("go"))
+            .await
+            .expect("an unanswered proposal must not outlive the turn budget");
+        assert!(matches!(result, Err(AgentError::BudgetExceeded(_))));
+        let (_, reply) = proposals.try_recv().expect("a plan was proposed");
+        assert!(reply.is_closed());
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 0);
+        let history = agent.session.read().provider_messages();
+        let result = history.last().unwrap();
+        assert_eq!(result.role, Role::Tool);
+        assert_eq!(result.tool_call_id.as_deref(), Some("call_1"));
     }
 
     /// The whole point of the gate: a rejected plan runs nothing at all.
