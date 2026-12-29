@@ -966,7 +966,7 @@ pub fn shell_segments(command: &str) -> Vec<String> {
             escaped = false;
             continue;
         }
-        if quote.is_none() && c == '\\' {
+        if quote != Some('\'') && c == '\\' {
             cur.push(c);
             escaped = true;
             continue;

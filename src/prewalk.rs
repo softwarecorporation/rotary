@@ -332,7 +332,13 @@ mod tests {
 
     #[test]
     fn compound_shell_writes_mutate() {
-        for command in ["true && rm file", "ls ; mv a b", "echo hi || rm file"] {
+        for command in [
+            "true && rm file",
+            "ls ; mv a b",
+            "echo hi || rm file",
+            r#"cat "missing\"file" || touch marker"#,
+            r#"cat 'one\' || touch marker"#,
+        ] {
             let args = serde_json::json!({"command": command}).to_string();
             assert!(shell_mutates(&args), "{command}");
         }
@@ -346,6 +352,8 @@ mod tests {
             "ls; echo ok",
             "echo 'a; rm file' && pwd",
             "echo \"a && rm file\"; pwd",
+            r#"echo "a\" || touch marker"; pwd"#,
+            r#"echo 'a\" && touch marker' || pwd"#,
         ] {
             let args = serde_json::json!({"command": command}).to_string();
             let mut p = Prewalk::new("big", Some("smol".into()));
