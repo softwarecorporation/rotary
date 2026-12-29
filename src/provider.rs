@@ -182,6 +182,8 @@ pub struct OpenAIProvider {
     prompt_cache: crate::prompt_cache::PromptCacheConfig,
     /// Headers every request carries (gateway routing, beta flags).
     extra_headers: reqwest::header::HeaderMap,
+    /// Only models whose adaptive request has been accepted by this endpoint.
+    adaptive_thinking_models: DashMap<String, ()>,
 }
 
 #[cfg(feature = "providers")]
@@ -229,6 +231,7 @@ impl OpenAIProvider {
             provider_name: provider_name.into(),
             prompt_cache,
             extra_headers: reqwest::header::HeaderMap::new(),
+            adaptive_thinking_models: DashMap::new(),
         }
     }
 
@@ -338,7 +341,7 @@ impl Provider for OpenAIProvider {
         tools: &[serde_json::Value],
         reasoning_effort: Option<&str>,
     ) -> Result<StreamResult, ProviderError> {
-        let body = if self.provider_id == "anthropic" {
+        let mut body = if self.provider_id == "anthropic" {
             anthropic_request(
                 messages,
                 system,
@@ -363,46 +366,123 @@ impl Provider for OpenAIProvider {
         } else {
             "chat/completions"
         };
-        let response = self
-            .request(&body, endpoint)
-            .send()
-            .await
-            .map_err(|e| ProviderError::Http(e.to_string()))?;
-
-        if !response.status().is_success() {
+        let anthropic_effort = reasoning_effort
+            .filter(|_| self.provider_id == "anthropic" && body.get("thinking").is_some());
+        let mut adaptive =
+            anthropic_effort.is_some() && self.adaptive_thinking_models.contains_key(model);
+        if let Some(effort) = anthropic_effort.filter(|_| adaptive) {
+            use_adaptive_thinking(&mut body, effort);
+        }
+        // Negotiate only before returning a stream. The adaptive flag bounds this
+        // to one retry, including when the adaptive request itself is rejected.
+        let response = loop {
+            let response = self
+                .request(&body, endpoint)
+                .send()
+                .await
+                .map_err(|e| ProviderError::Http(e.to_string()))?;
+            if response.status().is_success() {
+                if adaptive {
+                    self.adaptive_thinking_models.insert(model.to_owned(), ());
+                }
+                break response;
+            }
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
+            if let Some(effort) = anthropic_effort.filter(|_| {
+                !adaptive
+                    && status == reqwest::StatusCode::BAD_REQUEST
+                    && requires_adaptive_thinking(&text)
+            }) {
+                use_adaptive_thinking(&mut body, effort);
+                adaptive = true;
+                continue;
+            }
             error!("provider error {status}: {text}");
             return Err(ProviderError::Api(format!("{status}: {text}")));
-        }
+        };
 
         let byte_stream = response.bytes_stream();
         let sse_stream = eventsource_stream::Eventsource::eventsource(byte_stream);
-        let provider_id = self.provider_id.clone();
-
-        use futures::StreamExt;
-        let mapped = sse_stream
-            .scan(StreamState::default(), move |state, event_result| {
-                let result = match event_result {
-                    Ok(event) if event.data == "[DONE]" => vec![Ok(StreamEvent::Done)],
-                    Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
-                        Ok(json) => parse_sse_events(&json, &provider_id, state),
-                        Err(e) => {
-                            debug!(
-                                "sse parse error: {e} (data: {})",
-                                &event.data[..event.data.len().min(200)]
-                            );
-                            Vec::new()
-                        }
-                    },
-                    Err(e) => vec![Err(ProviderError::Stream(e.to_string()))],
-                };
-                std::future::ready(Some(result))
-            })
-            .flat_map(futures::stream::iter);
-
-        Ok(Box::new(Box::pin(mapped)))
+        Ok(provider_events(sse_stream, self.provider_id.clone()))
     }
+}
+
+#[cfg(feature = "providers")]
+fn provider_events<E: std::fmt::Display + Send + 'static>(
+    sse_stream: impl futures::Stream<Item = Result<eventsource_stream::Event, E>>
+        + Send
+        + Unpin
+        + 'static,
+    provider_id: String,
+) -> StreamResult {
+    use futures::{stream, StreamExt};
+    use tokio::time::{timeout_at, Instant};
+
+    let initial = Some((sse_stream, provider_id, StreamState::default()));
+    let mapped = stream::unfold(initial, |next| async move {
+        let (mut sse, provider_id, mut state) = next?;
+        let mut events = Vec::new();
+        if let Some(terminal) = state.pending_terminal.take() {
+            // A missing or stalled usage trailer must not change the choice's outcome.
+            let deadline = Instant::now() + std::time::Duration::from_secs(1);
+            while Instant::now() < deadline {
+                let Ok(Some(Ok(event))) = timeout_at(deadline, sse.next()).await else {
+                    break;
+                };
+                if event.data == "[DONE]" {
+                    break;
+                }
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) {
+                    if let Some(usage) = json.get("usage").and_then(parse_token_usage) {
+                        events.push(Ok(StreamEvent::Usage(usage)));
+                        break;
+                    }
+                }
+            }
+            events.push(terminal);
+            return Some((events, None));
+        }
+        let Some(next) = sse.next().await else {
+            return (provider_id == "openai").then(|| {
+                let error = ProviderError::Stream("unexpected EOF before completion".into());
+                (vec![Err(error)], None)
+            });
+        };
+        match next {
+            Ok(event) if event.data == "[DONE]" => events.push(Ok(StreamEvent::Done)),
+            Ok(event) => match serde_json::from_str::<serde_json::Value>(&event.data) {
+                Ok(json) => events = parse_sse_events(&json, &provider_id, &mut state),
+                Err(e) => debug!("sse parse error: {e}"),
+            },
+            Err(e) => events.push(Err(ProviderError::Stream(e.to_string()))),
+        }
+        let done = matches!(events.last(), Some(Ok(StreamEvent::Done) | Err(_)));
+        Some((events, (!done).then_some((sse, provider_id, state))))
+    })
+    .flat_map(stream::iter);
+    Box::new(Box::pin(mapped))
+}
+
+#[cfg(feature = "providers")]
+fn requires_adaptive_thinking(text: &str) -> bool {
+    let Ok(error) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    error["error"]["message"].as_str().is_some_and(|message| {
+        message.contains("\"thinking.type.enabled\" is not supported for this model.")
+            && message.contains(
+                "Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior.",
+            )
+    })
+}
+
+#[cfg(feature = "providers")]
+fn use_adaptive_thinking(body: &mut serde_json::Value, effort: &str) {
+    // Preserve the host's effort (including xhigh), rather than assuming max
+    // support or inferring an effort mapping from the model's name.
+    body["thinking"] = serde_json::json!({"type": "adaptive"});
+    body["output_config"] = serde_json::json!({"effort": effort});
 }
 
 #[cfg(feature = "providers")]
@@ -544,6 +624,7 @@ fn anthropic_request(
     }
     if let Some(effort) = reasoning_effort {
         let budget = match effort {
+            "none" => return body,
             "low" => 1_024,
             "medium" => 4_096,
             "high" => 8_192,
@@ -561,6 +642,7 @@ fn anthropic_request(
 struct StreamState {
     tool_calls: BTreeMap<usize, ToolCall>,
     usage: crate::cost::TokenUsage,
+    pending_terminal: Option<Result<StreamEvent, ProviderError>>,
 }
 
 #[cfg(feature = "providers")]
@@ -579,7 +661,8 @@ fn parse_sse_events(
     // dropped the tool calls and stalled the agent loop.
     let mut events = Vec::new();
 
-    if let Some(usage) = json.get("usage").and_then(parse_token_usage) {
+    let usage = json.get("usage").and_then(parse_token_usage);
+    if let Some(usage) = usage {
         events.push(Ok(StreamEvent::Usage(usage)));
     }
 
@@ -628,9 +711,6 @@ fn parse_sse_events(
     let finish = json["choices"][0]
         .get("finish_reason")
         .and_then(|f| f.as_str());
-    if matches!(finish, Some("stop")) {
-        events.push(Ok(StreamEvent::Done));
-    }
     if matches!(finish, Some("tool_calls")) {
         events.extend(
             state
@@ -639,6 +719,20 @@ fn parse_sse_events(
                 .into_values()
                 .map(|call| Ok(StreamEvent::ToolCall(call))),
         );
+    }
+    let terminal = match finish {
+        Some(reason @ ("length" | "content_filter")) => Err(ProviderError::Api(format!(
+            "incomplete response: finish_reason={reason}"
+        ))),
+        Some("stop") => Ok(StreamEvent::Done),
+        Some("tool_calls") if provider_id == "openai" => Ok(StreamEvent::Done),
+        _ => return events,
+    };
+    // Compatible providers can also send a usage trailer after truncation.
+    if usage.is_none() && (provider_id == "openai" || terminal.is_err()) {
+        state.pending_terminal = Some(terminal);
+    } else {
+        events.push(terminal);
     }
 
     events
@@ -911,6 +1005,130 @@ mod tests {
     }
 
     #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_partial_text_does_not_complete_on_truncation_or_eof() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        for reason in ["length", "content_filter", ""] {
+            let mut body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".to_owned();
+            if !reason.is_empty() {
+                let end = serde_json::json!({"choices":[{"finish_reason":reason}]});
+                body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+            }
+            let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
+            let mut events = provider_events(sse, "openai".into());
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(StreamEvent::Delta(_)))
+            ));
+            let Some(Err(error)) = events.next().await else {
+                panic!("accepted incomplete response: {reason}");
+            };
+            assert_eq!(error.is_transient(), reason.is_empty());
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn incomplete_response_delivers_usage_once_before_error() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let usage = serde_json::json!({"prompt_tokens":321,"completion_tokens":17});
+        for reason in ["length", "content_filter"] {
+            for (provider, inline) in [("openai", false), ("openai", true), ("openrouter", false)] {
+                let end = serde_json::json!({
+                    "choices":[{"finish_reason":reason}], "usage":inline.then_some(&usage)
+                });
+                let trailer = serde_json::json!({"choices":[],"usage":usage});
+                let body = format!("data: {end}\n\ndata: {trailer}\n\ndata: [DONE]\n\n");
+                let sse = futures::stream::iter([Ok::<_, std::io::Error>(body)]).eventsource();
+                let mut events = provider_events(sse, provider.into());
+                let Some(Ok(StreamEvent::Usage(tokens))) = events.next().await else {
+                    panic!("missing usage before {reason} error (inline={inline})");
+                };
+                assert_eq!((tokens.input_tokens, tokens.output_tokens), (321, 17));
+                assert!(
+                    matches!(events.next().await, Some(Err(ProviderError::Api(message)))
+                    if message == format!("incomplete response: finish_reason={reason}"))
+                );
+                assert!(events.next().await.is_none());
+            }
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_stop_delivers_usage_before_done() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2860,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let mut events = provider_events(sse, "openai".into());
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Delta(text))) if text == "pong")
+        );
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Usage(usage))) if usage.input_tokens == 2860)
+        );
+        assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(events.next().await.is_none());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test(start_paused = true)]
+    async fn only_openai_waits_for_missing_usage_and_wait_is_bounded() {
+        use eventsource_stream::Eventsource;
+        use futures::{stream, StreamExt};
+        use tokio::time::{timeout, Duration, Instant};
+
+        for provider in ["custom", "openai"] {
+            let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+            let sse = stream::iter([Ok::<_, std::io::Error>(stop)])
+                .chain(stream::pending())
+                .eventsource();
+            let mut events = provider_events(sse, provider.into());
+            let start = Instant::now();
+            let event = timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap();
+            assert!(matches!(event, Some(Ok(StreamEvent::Done))));
+            assert_eq!(start.elapsed().is_zero(), provider == "custom");
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn openai_tool_call_precedes_usage_trailer() {
+        use eventsource_stream::Eventsource;
+        use futures::StreamExt;
+
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let sse = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)).eventsource();
+        let mut events = provider_events(sse, "openai".into());
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::ToolCall(call))) if call.id == "call_1" && call.name == "ls" && call.arguments == "{}")
+        );
+        assert!(
+            matches!(events.next().await, Some(Ok(StreamEvent::Usage(usage))) if usage.input_tokens == 42)
+        );
+        assert!(matches!(events.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(events.next().await.is_none());
+    }
+
+    #[cfg(feature = "providers")]
     #[test]
     fn parses_openai_usage_chunk() {
         let mut state = StreamState::default();
@@ -1044,6 +1262,21 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[test]
+    fn anthropic_none_effort_omits_thinking_and_keeps_default_token_limit() {
+        let body = anthropic_request(
+            &[Message::user("hello")],
+            &None,
+            "claude-sonnet-4",
+            &[],
+            Some("none"),
+            &crate::prompt_cache::PromptCacheConfig::disabled(),
+        );
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 8192);
+    }
+
+    #[cfg(feature = "providers")]
+    #[test]
     fn builds_native_anthropic_request_and_stream() {
         let messages = vec![
             Message::user("inspect"),
@@ -1125,5 +1358,256 @@ mod tests {
             false,
         );
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[cfg(feature = "providers")]
+    mod thinking_negotiation {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const INCOMPATIBLE: &str = "\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior.";
+        const DONE: &str = "data: {\"type\":\"message_stop\"}\n\n";
+
+        fn rejection() -> String {
+            serde_json::json!({"type": "error", "error": {
+                "type": "invalid_request_error", "message": INCOMPATIBLE
+            }})
+            .to_string()
+        }
+
+        struct Server {
+            url: String,
+            stop: tokio::sync::oneshot::Sender<()>,
+            task: tokio::task::JoinHandle<Vec<serde_json::Value>>,
+        }
+
+        impl Server {
+            async fn start(responses: Vec<(u16, String)>) -> Self {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let (stop, mut stopped) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(async move {
+                    let mut requests = Vec::new();
+                    loop {
+                        let (mut socket, _) = tokio::select! {
+                            _ = &mut stopped => break,
+                            accepted = listener.accept() => accepted.unwrap(),
+                        };
+                        let mut raw = Vec::new();
+                        let (header_end, length) = loop {
+                            let mut chunk = [0; 4096];
+                            let n = socket.read(&mut chunk).await.unwrap();
+                            assert_ne!(n, 0, "request ended before headers");
+                            raw.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                let length = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (key, value) = line.split_once(':')?;
+                                        key.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().unwrap())
+                                    })
+                                    .unwrap();
+                                break (end + 4, length);
+                            }
+                        };
+                        while raw.len() < header_end + length {
+                            let mut chunk = [0; 4096];
+                            let n = socket.read(&mut chunk).await.unwrap();
+                            assert_ne!(n, 0, "request ended before body");
+                            raw.extend_from_slice(&chunk[..n]);
+                        }
+                        requests.push(
+                            serde_json::from_slice(&raw[header_end..header_end + length]).unwrap(),
+                        );
+                        let fallback = (500, "unexpected request".to_string());
+                        let (status, body) = responses.get(requests.len() - 1).unwrap_or(&fallback);
+                        let response = format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                    requests
+                });
+                Self { url, stop, task }
+            }
+
+            fn provider(&self, id: &str) -> OpenAIProvider {
+                OpenAIProvider::with_base_url(&self.url, "", id, "test")
+                    .with_prompt_cache(crate::prompt_cache::PromptCacheConfig::disabled())
+            }
+
+            async fn finish(self) -> Vec<serde_json::Value> {
+                self.stop.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        }
+
+        async fn call(
+            provider: &OpenAIProvider,
+            model: &str,
+            effort: Option<&str>,
+        ) -> Result<Vec<StreamEvent>, ProviderError> {
+            use futures::TryStreamExt;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                provider
+                    .stream(&[Message::user("solve")], &None, model, &[], effort)
+                    .await?
+                    .try_collect()
+                    .await
+            })
+            .await
+            .expect("local HTTP request timed out")
+        }
+
+        fn legacy(model: &str, budget: u32) -> serde_json::Value {
+            serde_json::json!({
+                "model": model, "stream": true, "max_tokens": budget + 8192,
+                "messages": [{"role": "user", "content": "solve"}],
+                "thinking": {"type": "enabled", "budget_tokens": budget}
+            })
+        }
+
+        #[tokio::test]
+        async fn retries_explicit_rejection_once_and_remembers_only_that_model() {
+            let server = Server::start(vec![
+                (400, rejection()),
+                (200, DONE.into()),
+                (200, DONE.into()),
+                (200, DONE.into()),
+                (200, DONE.into()),
+                (200, DONE.into()),
+            ])
+            .await;
+            let provider = server.provider("anthropic");
+            assert!(matches!(
+                call(&provider, "opaque-model", Some("xhigh"))
+                    .await
+                    .unwrap()[0],
+                StreamEvent::Done
+            ));
+            call(&provider, "opaque-model", Some("medium"))
+                .await
+                .unwrap();
+            call(&provider, "other-model", Some("high")).await.unwrap();
+            call(&provider, "opaque-model", None).await.unwrap();
+            call(&provider, "opaque-model", Some("none")).await.unwrap();
+            let mut adaptive = legacy("opaque-model", 16384);
+            adaptive["thinking"] = serde_json::json!({"type": "adaptive"});
+            adaptive["output_config"] = serde_json::json!({"effort": "xhigh"});
+            let mut subsequent = adaptive.clone();
+            subsequent["max_tokens"] = serde_json::json!(12288);
+            subsequent["output_config"]["effort"] = serde_json::json!("medium");
+            let no_effort = serde_json::json!({
+                "model": "opaque-model", "stream": true, "max_tokens": 8192,
+                "messages": [{"role": "user", "content": "solve"}]
+            });
+            assert_eq!(
+                server.finish().await,
+                vec![
+                    legacy("opaque-model", 16384),
+                    adaptive,
+                    subsequent,
+                    legacy("other-model", 8192),
+                    no_effort.clone(),
+                    no_effort,
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn legacy_haiku_remains_a_single_request() {
+            let server = Server::start(vec![(200, DONE.into())]).await;
+            call(
+                &server.provider("anthropic"),
+                "claude-haiku-4-5",
+                Some("low"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                server.finish().await,
+                vec![legacy("claude-haiku-4-5", 1024)]
+            );
+        }
+
+        #[tokio::test]
+        async fn unrelated_errors_auth_and_ordinary_providers_are_not_retried() {
+            for (id, effort, status, error) in [
+                (
+                    "anthropic",
+                    Some("high"),
+                    400,
+                    "invalid max_tokens".to_string(),
+                ),
+                (
+                    "anthropic",
+                    Some("high"),
+                    400,
+                    serde_json::json!({"error": {"message": "Use adaptive thinking"}}).to_string(),
+                ),
+                ("anthropic", Some("high"), 401, rejection()),
+                ("anthropic", Some("high"), 500, rejection()),
+                ("anthropic", None, 400, rejection()),
+                ("openai", Some("xhigh"), 400, rejection()),
+            ] {
+                let server = Server::start(vec![(status, error.clone())]).await;
+                let result = call(&server.provider(id), "unknown", effort).await;
+                assert!(
+                    matches!(result, Err(ProviderError::Api(message)) if message.contains(&error))
+                );
+                let requests = server.finish().await;
+                assert_eq!(requests.len(), 1, "{id} {status} {effort:?}");
+                if effort.is_none() || id == "openai" {
+                    assert!(requests[0].get("thinking").is_none());
+                    assert!(requests[0].get("output_config").is_none());
+                }
+                if id == "openai" {
+                    assert_eq!(requests[0]["reasoning_effort"], "xhigh");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn rejected_adaptive_retry_is_not_cached_or_retried_again() {
+            let server = Server::start(vec![
+                (400, rejection()),
+                (400, rejection()),
+                (200, DONE.into()),
+            ])
+            .await;
+            let provider = server.provider("anthropic");
+            assert!(matches!(
+                call(&provider, "unknown", Some("high")).await,
+                Err(ProviderError::Api(_))
+            ));
+            call(&provider, "unknown", Some("high")).await.unwrap();
+            let mut adaptive = legacy("unknown", 8192);
+            adaptive["thinking"] = serde_json::json!({"type": "adaptive"});
+            adaptive["output_config"] = serde_json::json!({"effort": "high"});
+            assert_eq!(
+                server.finish().await,
+                vec![legacy("unknown", 8192), adaptive, legacy("unknown", 8192)]
+            );
+        }
+
+        #[tokio::test]
+        async fn incompatible_error_after_stream_starts_does_not_retry() {
+            let event = format!("data: {}\n\n", rejection());
+            let server = Server::start(vec![(200, event)]).await;
+            let provider = server.provider("anthropic");
+            // Existing SSE error handling is unchanged; consuming even an
+            // incompatible-thinking error event cannot trigger negotiation.
+            assert!(matches!(
+                call(&provider, "unknown", Some("high")).await,
+                Err(ProviderError::Api(message)) if message == INCOMPATIBLE
+            ));
+            assert_eq!(server.finish().await, vec![legacy("unknown", 8192)]);
+        }
     }
 }

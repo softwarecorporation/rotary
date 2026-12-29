@@ -56,6 +56,7 @@ impl Agent {
         &self,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
+        destination: Option<&super::reads::ReadTracker>,
     ) -> ToolResult {
         let plan = match parse_plan(&call.arguments) {
             Ok(plan) => plan,
@@ -68,6 +69,7 @@ impl Agent {
 
         let deadline = Instant::now() + PIPELINE_TIMEOUT;
         let mut completed = HashMap::<String, ToolResult>::new();
+        let mut staged = self.reads.as_ref().map(|_| HashMap::new());
         let mut pending: HashSet<usize> = (0..plan.steps.len()).collect();
 
         while !pending.is_empty() {
@@ -141,7 +143,7 @@ impl Agent {
                         .cancellation
                         .run(tokio::time::timeout(
                             remaining,
-                            Box::pin(self.execute_tools_sync(&batch, ctx)),
+                            Box::pin(self.execute_tools_sync(&batch, ctx, staged.as_mut())),
                         ))
                         .await
                     {
@@ -164,7 +166,16 @@ impl Agent {
         }
 
         match selected_output(&plan.output, &completed) {
-            Ok(output) => ToolResult::ok(&call.id, output),
+            Ok((output, visible)) => {
+                if let (Some(reads), Some(mut staged)) = (destination, staged) {
+                    for step in visible {
+                        if let Some(read) = staged.remove(&format!("{}:{step}", call.id)) {
+                            reads.publish(&read, &call.id, &output);
+                        }
+                    }
+                }
+                ToolResult::ok(&call.id, output)
+            }
             Err(error) => ToolResult::err(&call.id, error),
         }
     }
@@ -304,11 +315,12 @@ fn expand_references(
     }
 }
 
-fn selected_output(
-    output: &PipelineOutput,
+fn selected_output<'a>(
+    output: &'a PipelineOutput,
     results: &HashMap<String, ToolResult>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<&'a str>), String> {
     let mut selected = Vec::with_capacity(output.select.len());
+    let mut visible = Vec::new();
     for selection in &output.select {
         let result = results
             .get(&selection.step)
@@ -320,6 +332,9 @@ fn selected_output(
             &result.content,
             selection.max_bytes,
         )?;
+        if !result.is_error && result.spill.is_none() && content == result.content {
+            visible.push(selection.step.as_str());
+        }
         selected.push(serde_json::json!({
             "step": selection.step,
             "ok": !result.is_error,
@@ -327,6 +342,7 @@ fn selected_output(
         }));
     }
     serde_json::to_string(&serde_json::json!({ "results": selected }))
+        .map(|output| (output, visible))
         .map_err(|error| format!("failed to serialize pipeline output: {error}"))
 }
 

@@ -5,8 +5,8 @@ edition = "2021"
 rust-version = "1.89"
 license = "MPL-2.0"
 description = "The agent harness engine — loop, tools, providers, sessions, permissions, computer-use"
-repository = "https://github.com/tschk/rotary"
-homepage = "https://github.com/tschk/rotary"
+repository = "https://github.com/softwarecorporation/rotary"
+homepage = "https://github.com/softwarecorporation/rotary"
 keywords = ["agent", "harness", "llm", "mcp", "coding"]
 categories = ["development-tools", "api-bindings", "asynchronous", "command-line-utilities"]
 
@@ -28,14 +28,14 @@ path = "src/lib.rs"
 default = ["native", "builtin-tools"]
 # Host-driven agent state machine: no native runtime, filesystem, network or RNG.
 lite = []
-native = ["dep:tracing", "dep:dashmap", "dep:moka", "dep:uuid", "dep:chrono", "dep:cancellation-token", "dep:sha2", "dep:tempfile", "tokio/rt", "tokio/time", "tokio/macros", "tokio/fs", "tokio/io-util"]
+native = ["dep:rustix", "dep:tracing", "dep:dashmap", "dep:moka", "dep:uuid", "dep:chrono", "dep:cancellation-token", "dep:sha2", "dep:tempfile", "tokio/rt", "tokio/time", "tokio/macros", "tokio/fs", "tokio/io-util"]
 # Product CLI (`rx4` binary). Slim library hosts should leave this off.
 cli = ["native", "dep:clap"]
-computer-use = ["native", "dep:ed25519-dalek", "dep:hex", "dep:rand_core", "dep:praefectus"]
+computer-use = ["native", "dep:ed25519-dalek", "dep:hex", "dep:getrandom", "dep:praefectus"]
 # Native loop uses JoinSet/timers; IPC adds net/process extras.
 ipc = ["native", "tokio/net", "tokio/io-util", "tokio/sync", "tokio/process", "tokio/rt-multi-thread", "dep:subtle"]
 providers = ["native", "dep:reqwest", "reqwest/json", "reqwest/rustls-tls", "dep:eventsource-stream", "dep:futures"]
-builtin-tools = ["native", "dep:regex", "tokio/process"]
+builtin-tools = ["native", "dep:regex", "tokio/process", "dep:tree-sitter", "dep:tree-sitter-rust"]
 memory = ["native", "dep:rusqlite"]
 mcp = ["native", "tokio/process", "tokio/io-util", "tokio/sync", "dep:reqwest", "reqwest/json", "reqwest/rustls-tls", "dep:futures"]
 sqlite-sessions = ["native", "dep:rusqlite"]
@@ -79,16 +79,18 @@ reqwest = { version = "0.12", features = ["json", "stream", "blocking"], default
 eventsource-stream = { version = "0.2", optional = true }
 futures = { version = "0.3", optional = true }
 regex = { version = "1", optional = true }
-fff-search = { version = "0.10.2-nightly.686a849", optional = true }
+tree-sitter = { version = "0.26", optional = true }
+tree-sitter-rust = { version = "0.24", optional = true }
+fff-search = { version = "=0.10.2-nightly.1eb913e", optional = true }
 
 # Optional — sandboxed LuaJIT for the `script` tool
 mlua = { version = "0.10", default-features = false, features = ["luajit", "vendored"], optional = true }
 
 # Optional — computer-use
-ed25519-dalek = { version = "2.1", default-features = false, features = ["rand_core", "std"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"], optional = true }
 hex = { version = "0.4", optional = true }
-rand_core = { version = "0.6", features = ["getrandom"], optional = true }
-praefectus = { version = "0.8.0", optional = true }
+getrandom = { version = "0.4", optional = true }
+praefectus = { version = "0.9.1", optional = true }
 
 # Optional — memory / sqlite-sessions
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
@@ -104,8 +106,8 @@ tempfile = { version = "3", optional = true }
 # IPC token compare. Marketplace does not use this crate.
 subtle = { version = "2.6.1", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["process"], optional = true }
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["process", "fs"], optional = true }
 
 [[example]]
 name = "provider_agent"
