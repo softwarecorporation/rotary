@@ -201,30 +201,47 @@ fn classify(command: &str, exit: i32, output: &str) -> Option<Kind> {
 
 #[cfg(feature = "builtin-tools")]
 fn go_tests_skipped(output: &str) -> bool {
-    if !output.contains("no test") {
+    if !output.contains("no test") && !output.contains("--- SKIP:") && !output.contains("\"skip\"")
+    {
         return false;
     }
     let mut empty_package = false;
     let mut ran_package = false;
     let mut warning = false;
+    let mut skipped = false;
     for line in output.lines() {
         // `go test -json` wraps each line in an output event.
         let event = line
             .starts_with('{')
             .then(|| serde_json::from_str::<serde_json::Value>(line).ok())
             .flatten();
+        if let Some(test) = event.as_ref().filter(|e| e["Test"].is_string()) {
+            match test["Action"].as_str() {
+                Some("pass") => return false,
+                Some("skip") => skipped = true,
+                _ => (),
+            }
+        }
         let line = event
             .as_ref()
             .and_then(|e| e["Output"].as_str())
             .unwrap_or(line)
-            .trim_end();
-        if line.starts_with("ok  \t") && !line.ends_with(" [no tests to run]") {
+            .trim();
+        if line.starts_with("--- PASS:") {
+            return false;
+        } else if line.starts_with("--- SKIP:") {
+            skipped = true;
+        } else if line.starts_with("ok  \t") && !line.ends_with(" [no tests to run]") {
             ran_package = true;
         } else if line.ends_with(" [no tests to run]") || line.ends_with("\t[no test files]") {
             empty_package = true;
         } else if line == "testing: warning: no tests to run" {
             warning = true;
         }
+    }
+    // Go still prints PASS and an ok package line when every test skipped.
+    if skipped {
+        return true;
     }
     // Without a package argument Go prints the warning followed by a plain `ok`.
     if empty_package {
@@ -236,14 +253,14 @@ fn go_tests_skipped(output: &str) -> bool {
 
 #[cfg(feature = "builtin-tools")]
 fn pytest_only_skips(output: &str) -> bool {
-    // A skip in a progress line is not the final, timed pytest summary.
-    let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
-    let text = String::from_utf8_lossy(tail);
     // Bash appends stderr after stdout, including Bun's script announcement.
-    let stdout = text
+    let stdout = output
         .rsplit_once("\n--- stderr ---\n")
-        .map_or(text.as_ref(), |(out, _)| out);
-    let line = stdout.trim_end().lines().next_back().unwrap_or_default();
+        .map_or(output, |(out, _)| out);
+    // A skip in a progress line is not the final, timed pytest summary.
+    let tail = &stdout.as_bytes()[stdout.len().saturating_sub(MAX_BYTES)..];
+    let text = String::from_utf8_lossy(tail);
+    let line = text.trim_end().lines().next_back().unwrap_or_default();
     let Some((counts, duration)) = line.split_once(" in ") else {
         return false;
     };
@@ -926,6 +943,9 @@ mod tests {
         let passed = "ok  \texample.org/cli\t0.071s";
         let warning = "testing: warning: no tests to run\nPASS";
         let output = |line: &str| json!({"Action":"output", "Output":format!("{line}\n")});
+        let skip = "--- SKIP: TestOffline (0.00s)";
+        let skipped = json!({"Action":"skip", "Test":"TestOffline"});
+        let ok = json!({"Action":"pass", "Package":"example.org/cli"});
         let large = format!("{empty}\n").repeat(MAX_BYTES / empty.len() + 1);
         for (command, text) in [
             ("go test ./lib", empty.to_owned()),
@@ -933,6 +953,9 @@ mod tests {
             ("go test -run Missing ./...", format!("{filtered}\n{empty}")),
             ("go test -run Missing", format!("{warning}\n{passed}")),
             ("go test -json ./lib", output(empty).to_string()),
+            ("go test -v", format!("{skip}\nPASS\n{passed}")),
+            ("go test -json", format!("{}\n{ok}", output(skip))),
+            ("go test -json", format!("{skipped}\n{ok}")),
         ] {
             assert!(classify(command, 0, &text).is_none(), "{command}");
             assert!(matches!(classify(command, 1, &text), Some(Kind::Test)));
@@ -942,6 +965,11 @@ mod tests {
             format!("{large}{passed}"),
             format!("{warning}\n{filtered}\n{passed}"),
             format!("{}\n{}", output(passed), output(empty)),
+            format!("{skip}\n--- PASS: TestLocal (0.01s)\nPASS\n{passed}"),
+            format!(
+                "{}\n{skipped}\n{ok}",
+                json!({"Action":"pass", "Test":"TestLocal"})
+            ),
         ] {
             assert!(matches!(
                 classify("go test ./...", 0, &text),
@@ -952,11 +980,16 @@ mod tests {
 
     #[test]
     fn pytest_skips_alone_do_not_verify_a_fix() {
+        let noisy = format!(
+            "1 skipped in 0.01s\n--- stderr ---\n{}",
+            "x".repeat(MAX_BYTES + 1)
+        );
         for command in ["pytest -q", "python3 -m pytest -k skip"] {
             for output in [
                 "1 skipped in 0.01s",
                 "=== 2 skipped, 3 deselected in 0.02s ===",
                 "1 skipped, 2 warnings in 70.01s (0:01:10)",
+                &noisy,
             ] {
                 assert!(
                     classify(command, 0, output).is_none(),
@@ -1048,6 +1081,77 @@ mod tests {
         std::fs::write(&cargo, "#!/bin/sh\ntest ! -f changed\n").unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
         [call("c", "bash", json!({"command":"PATH=. cargo check"}))]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_file_write_keeps_overlapping_checks_stale() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::unix::pipe::OpenOptions;
+
+        let root = tempfile::tempdir().unwrap();
+        let check = check_unchanged(root.path());
+        let mut runner = agent(root.path());
+        runner.set_feedback_enabled(true);
+        let ctx = Arc::new(runner.tool_context());
+        let path = root.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let receiver = OpenOptions::new().open_receiver(&path).unwrap();
+        let keep_open = OpenOptions::new().open_sender(&path).unwrap();
+        // Use a blocking reader: kqueue can miss the first write to a named pipe.
+        let mut reader = tokio::fs::File::from_std(receiver.into_blocking_fd().unwrap().into());
+        // The first byte proves the blocking write started. The rest cannot fit in the pipe.
+        let size = 2 * 1024 * 1024;
+        let write = [call(
+            "w",
+            "write",
+            json!({"path":"pipe","content":"x".repeat(size)}),
+        )];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pending = runner.execute_tools_sync(&write, &ctx, None);
+            tokio::pin!(pending);
+            tokio::select! {
+                result = &mut pending => panic!("write did not block: {result:?}"),
+                byte = reader.read_u8() => assert_eq!(byte.unwrap(), b'x'),
+            }
+            drop(keep_open);
+            runner.cancel();
+            assert!(pending.await[0].is_error);
+            let next = Arc::new(runner.tool_context());
+            runner.execute_tools_sync(&check, &next, None).await;
+            let (summary, overlay) = runner.verification_state().unwrap();
+            assert!(
+                summary.success && overlay.contains("\"stale\""),
+                "{overlay}"
+            );
+            assert_eq!(
+                tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                    .await
+                    .unwrap(),
+                size as u64 - 1
+            );
+            while runner
+                .feedback
+                .as_ref()
+                .unwrap()
+                .workspace
+                .changes
+                .lock()
+                .running
+                != 0
+            {
+                tokio::task::yield_now().await;
+            }
+            assert!(runner.verification_state().unwrap().1.contains("\"stale\""));
+            runner.execute_tools_sync(&check, &next, None).await;
+            assert!(runner.verification_state().unwrap().1.contains("\"fresh\""));
+        })
+        .await
+        .expect("cancellation should return without waiting for the pipe to drain");
     }
 
     #[cfg(unix)]

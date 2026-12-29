@@ -2816,8 +2816,8 @@ impl Agent {
                     && progressive_mcp::is_synthetic(&self.tools, normalize_tool_name(&call.name));
                 let feedback = self.feedback.as_ref().filter(|_| !synthetic);
                 // A failed or cancelled process may still have changed the workspace.
-                let mutation = feedback
-                    .and_then(|f| f.begin(self.tools.effect_of(normalize_tool_name(&call.name))));
+                let effect = self.tools.effect_of(normalize_tool_name(&call.name));
+                let mutation = feedback.and_then(|f| f.begin(effect));
                 let capture =
                     (feedback.is_some() && !hedgeable[idx]).then(feedback::CaptureSlot::default);
                 let dispatch_capture = capture.clone();
@@ -2881,10 +2881,30 @@ impl Agent {
                         discovery_scope,
                     );
                     let result = if interruptible {
-                        ctx.cancellation
-                            .run(run)
-                            .await
-                            .unwrap_or_else(|_| ToolResult::err(&task_call.id, "turn cancelled"))
+                        let run =
+                            crate::tools::fs::FILE_WRITE_STARTED.scope(Default::default(), run);
+                        tokio::pin!(run);
+                        match ctx.cancellation.run(&mut run).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                if matches!(effect, ToolEffect::Write | ToolEffect::Process) {
+                                    tool_cache.invalidate_all();
+                                }
+                                let cancelled = ToolResult::err(&task_call.id, "turn cancelled");
+                                if run
+                                    .as_mut()
+                                    .take_value()
+                                    .is_some_and(|started| started.get())
+                                {
+                                    // Report cancellation promptly, but keep the mutation guard
+                                    // and invalidate again when the in-flight write settles.
+                                    let _ = tx.send((task_call.clone(), cancelled)).await;
+                                    run.await;
+                                    return;
+                                }
+                                cancelled
+                            }
+                        }
                     } else {
                         run.await
                     };
