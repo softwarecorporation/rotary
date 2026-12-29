@@ -433,6 +433,14 @@ pub trait Authorizer: Send + Sync {
         false
     }
 
+    /// Opt into progressive MCP only if the supplied policy determines MCP
+    /// denials (including discovery). Turning Allow into Ask is safe: real
+    /// calls still pass through authorization and approval. Never probe a call
+    /// here; this capability is read while building the model's tool list.
+    fn supports_progressive_mcp(&self) -> bool {
+        false
+    }
+
     fn authorize(
         &self,
         policy: &Policy,
@@ -547,6 +555,10 @@ impl PolicyAuthorizer {
 }
 
 impl Authorizer for PolicyAuthorizer {
+    fn supports_progressive_mcp(&self) -> bool {
+        true
+    }
+
     fn authorize(
         &self,
         policy: &Policy,

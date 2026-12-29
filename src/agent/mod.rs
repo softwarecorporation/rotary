@@ -5,10 +5,31 @@
 //! grok-build (moka cache, dashmap registry, parking_lot), and pi_agent_rust
 //! (stable event ordering, bounded tool recursion).
 
+pub(crate) mod feedback;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod file_checkpoint;
 mod pipeline;
+mod progressive_mcp;
+pub(crate) mod reads;
 mod tool_types;
 mod turn;
 pub use tool_types::*;
+
+/// Input waiting for the next provider round. The host owns fallback delivery
+/// when a prompt finishes without another model request.
+#[derive(Clone, Default)]
+pub struct SteeringHandle(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl SteeringHandle {
+    pub fn push(&self, text: String) {
+        let safe = crate::secrets::Redactor::new().redact(&text);
+        self.0.lock().push(safe);
+    }
+
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
 
 use crate::compaction::{
     apply_compaction_result, compact_messages_semantically, estimate_messages, project_compact,
@@ -318,7 +339,20 @@ pub fn is_planning_content(content: &str) -> bool {
 }
 
 pub fn wipe_planning_tokens(messages: &mut Vec<Message>) {
-    messages.retain(|m| !is_planning_content(&m.content));
+    messages.retain_mut(|m| retain_after_plan_approval(m.role, &mut m.content, &m.tool_calls));
+}
+
+// Only assistant prose is a plan. A call must survive to pair with its result.
+pub(crate) fn retain_after_plan_approval(
+    role: Role,
+    content: &mut String,
+    calls: &[ToolCall],
+) -> bool {
+    if role != Role::Assistant || !is_planning_content(content) {
+        return true;
+    }
+    content.clear();
+    !calls.is_empty()
 }
 
 pub type Subscriber = Arc<dyn Fn(&Event) + Send + Sync>;
@@ -355,6 +389,7 @@ impl Default for AsyncToolsConfig {
 /// One tool call that was backgrounded after outliving the sync window.
 struct BackgroundCall {
     call: ToolCall,
+    reads: Option<Arc<reads::ReadTracker>>,
     /// Result slot in the callset that hedged this call, while that callset
     /// has not returned to the model yet. `None` once the placeholder has
     /// been recorded as the call's tool message.
@@ -369,7 +404,11 @@ struct BackgroundCall {
 #[derive(Default)]
 struct BackgroundQueue {
     calls: Vec<BackgroundCall>,
+    // Key by result slot, not provider IDs (which may repeat).
+    inline_reads: std::collections::HashMap<usize, Arc<reads::ReadTracker>>,
 }
+
+type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
 
 impl Drop for BackgroundQueue {
     fn drop(&mut self) {
@@ -392,9 +431,19 @@ impl BackgroundQueue {
         self.calls.push(pending);
     }
 
+    fn stage_reads(
+        &mut self,
+        slot: usize,
+        live: &Arc<reads::ReadTracker>,
+    ) -> Arc<reads::ReadTracker> {
+        let stage = live.stage();
+        self.inline_reads.insert(slot, stage.clone());
+        stage
+    }
+
     /// Remove calls whose tasks already finished, returning their results.
     /// Tasks that died without sending (panic) become error results.
-    fn reap_finished(&mut self) -> Vec<(ToolCall, ToolResult)> {
+    fn reap_finished(&mut self) -> Vec<BackgroundResult> {
         let mut finished = Vec::new();
         let mut idx = 0;
         while idx < self.calls.len() {
@@ -402,7 +451,7 @@ impl BackgroundQueue {
                 Ok((call, result)) => {
                     let pending = self.calls.swap_remove(idx);
                     pending.handle.abort();
-                    finished.push((call, result));
+                    finished.push((call, result, pending.reads));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     let pending = self.calls.swap_remove(idx);
@@ -410,6 +459,7 @@ impl BackgroundQueue {
                     finished.push((
                         pending.call,
                         ToolResult::err(id, "background tool task failed"),
+                        None,
                     ));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
@@ -420,13 +470,16 @@ impl BackgroundQueue {
         finished
     }
 
-    /// Calls hedged in the current callset that finished while later batches
-    /// ran: their real result replaces the placeholder before anything is
-    /// recorded.
+    /// Calls hedged in the current callset that finished while later batches ran.
     fn reclaim_open(&mut self) -> Vec<(usize, ToolResult)> {
         let mut reclaimed = Vec::new();
         let mut idx = 0;
         while idx < self.calls.len() {
+            // Earlier callsets need message delivery, not slot replacement.
+            if self.calls[idx].open_slot.is_none() {
+                idx += 1;
+                continue;
+            }
             match self.calls[idx].rx.try_recv() {
                 Ok((_, result)) => {
                     let pending = self.calls.swap_remove(idx);
@@ -450,26 +503,19 @@ impl BackgroundQueue {
         reclaimed
     }
 
-    /// The callset returned a placeholder to the model; future completions
-    /// are delivered as `<background_result>` messages instead of slots.
-    fn close_open_slots(&mut self) {
-        for pending in &mut self.calls {
-            pending.open_slot = None;
-        }
-    }
-
     /// Wait for every pending call and return their results. Used when the
     /// turn completes so no call outlives it.
-    async fn drain_all(&mut self) -> Vec<(ToolCall, ToolResult)> {
+    async fn drain_all(&mut self) -> Vec<BackgroundResult> {
         let mut results = Vec::new();
         while let Some(mut pending) = self.calls.pop() {
             let outcome = pending.rx.recv().await;
             pending.handle.abort();
             match outcome {
-                Some((call, result)) => results.push((call, result)),
+                Some((call, result)) => results.push((call, result, pending.reads)),
                 None => results.push((
                     pending.call.clone(),
                     ToolResult::err(&pending.call.id, "background tool task failed"),
+                    None,
                 )),
             }
         }
@@ -582,8 +628,11 @@ pub struct Agent {
     /// budget is per-turn rather than per-agent.
     pub self_healing: Option<SelfHealingRetry>,
     pub provider: Option<Arc<dyn Provider>>,
+    subagent_provider: Option<Arc<dyn Provider>>,
     pub max_tool_iterations: usize,
     pub auto_compact_after: usize,
+    /// Shorten old command and search output in provider requests under pressure.
+    pub fold_tool_results: bool,
     /// Opt-in session todo engine. `None` preserves the historical builtin tool.
     /// When enabled, each provider request receives a fresh, transient todo
     /// snapshot without adding it to the durable message history.
@@ -592,6 +641,7 @@ pub struct Agent {
     pub todo_state: Arc<RwLock<TodoState>>,
     /// Hashline visibility from the last tagged read, shared across tool calls.
     hashline_sight: Arc<RwLock<crate::hashline::HashlineSight>>,
+    reads: Option<Arc<reads::ReadTracker>>,
     /// Opt-in command that must pass before a task can complete.
     pub quality_gate: Option<QualityGateConfig>,
     #[cfg(feature = "graph-memory")]
@@ -604,6 +654,7 @@ pub struct Agent {
         Option<crate::autoresearch_controller::AutoresearchControllerHandle>,
     /// Extra tool names the host added after scope selection (MCP, plugins).
     extra_allowed_tools: Vec<String>,
+    progressive_mcp: Option<Arc<progressive_mcp::Discovery>>,
     pub sandbox: Option<Arc<crate::sandbox::SandboxManager>>,
     pub os_sandbox: Option<Arc<crate::sandbox::OsSandboxRunner>>,
     #[cfg(feature = "ipc")]
@@ -625,11 +676,14 @@ pub struct Agent {
     #[cfg(feature = "personality")]
     pub personality: Option<crate::personality::Personality>,
     turn_cancellation: CancellationHandle,
+    steering: SteeringHandle,
+    steering_observer: Option<Box<dyn Fn(String) + Send + Sync>>,
     subagent_manager: crate::subagent::SubagentManager,
     subagent_parent_id: Option<String>,
     subagent_manager_attached: bool,
     subscribers: Vec<Subscriber>,
     pub messages: Arc<RwLock<Vec<Message>>>,
+    feedback: Option<parking_lot::Mutex<feedback::State>>,
     tool_cache: Cache<String, ToolResult>,
     pub budget: Option<AgentBudget>,
     pub pricing_registry: PricingRegistry,
@@ -647,6 +701,8 @@ pub struct Agent {
     file_versions: Option<Arc<RwLock<crate::snapshot::FileVersionGuard>>>,
     hunk_log: Arc<RwLock<crate::hashline::HunkLog>>,
     shadow_git: Option<crate::shadow_git::ShadowGit>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    checkpoints: Option<file_checkpoint::Journal>,
     worktree_claim: Option<crate::permissions::WorktreeClaim>,
     pub exec: Arc<crate::tools::exec::ExecRegistry>,
     pub subtasks: Arc<RwLock<Vec<crate::subtask::Subtask>>>,
@@ -688,11 +744,14 @@ impl Agent {
             async_tools: AsyncToolsConfig::default(),
             authorizer: None,
             provider: None,
+            subagent_provider: None,
             max_tool_iterations: 50,
             auto_compact_after: 0,
+            fold_tool_results: false,
             todo_config: None,
             todo_state: Arc::new(RwLock::new(TodoState::default())),
             hashline_sight: Arc::new(RwLock::new(crate::hashline::HashlineSight::new())),
+            reads: None,
             quality_gate: None,
             #[cfg(feature = "graph-memory")]
             semantic_recall: None,
@@ -700,6 +759,7 @@ impl Agent {
             #[cfg(feature = "autoresearch")]
             autoresearch_controller: None,
             extra_allowed_tools: Vec::new(),
+            progressive_mcp: None,
             sandbox: None,
             os_sandbox: None,
             #[cfg(feature = "ipc")]
@@ -718,11 +778,14 @@ impl Agent {
             #[cfg(feature = "personality")]
             personality: None,
             turn_cancellation: CancellationHandle::new(),
+            steering: SteeringHandle::default(),
+            steering_observer: None,
             subagent_manager: crate::subagent::SubagentManager::new(),
             subagent_parent_id: None,
             subagent_manager_attached: false,
             subscribers: Vec::new(),
             messages: Arc::new(RwLock::new(Vec::new())),
+            feedback: None,
             tool_cache: Cache::builder()
                 .max_capacity(10_000)
                 .time_to_live(std::time::Duration::from_secs(3600))
@@ -743,6 +806,8 @@ impl Agent {
             file_versions: None,
             hunk_log: Arc::new(RwLock::new(crate::hashline::HunkLog::new())),
             shadow_git: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            checkpoints: None,
             worktree_claim: None,
             exec: Arc::new(crate::tools::exec::ExecRegistry::new()),
             subtasks: Arc::new(RwLock::new(Vec::new())),
@@ -782,6 +847,21 @@ impl Agent {
     pub fn set_model_binding(&mut self, binding: ModelBinding) {
         self.model = binding.model_id.clone();
         self.model_binding = Some(binding);
+    }
+
+    /// Track builtin reads, warn about external changes and require a current
+    /// full read before overwriting a file. Disabled by default.
+    pub fn set_read_tracking_enabled(&mut self, enabled: bool) {
+        if enabled != self.reads.is_some() {
+            self.reads = enabled.then(Arc::default);
+            self.tool_cache.invalidate_all();
+        }
+    }
+
+    fn clear_reads(&self) {
+        if let Some(reads) = &self.reads {
+            reads.clear();
+        }
     }
 
     pub fn enable_file_guards(&mut self) {
@@ -840,6 +920,9 @@ impl Agent {
     }
 
     pub fn set_tools(&mut self, tools: ToolRegistry) {
+        if let Some(discovery) = &self.progressive_mcp {
+            discovery.clear();
+        }
         self.tools = Arc::new(tools);
     }
 
@@ -957,6 +1040,12 @@ impl Agent {
         self.provider = Some(provider);
     }
 
+    /// Override the provider available to nested-agent tools without changing
+    /// foreground inference. None preserves inheritance from the current agent.
+    pub fn set_subagent_provider(&mut self, provider: Option<Arc<dyn Provider>>) {
+        self.subagent_provider = provider;
+    }
+
     /// Snapshot the authority that a model-requested subagent may inherit.
     ///
     /// The snapshot intentionally carries live host gates and confinement, but
@@ -1059,6 +1148,13 @@ impl Agent {
 
     pub fn set_workspace_root(&mut self, path: impl Into<std::path::PathBuf>) {
         let new_root = path.into();
+        if new_root != self.workspace_root {
+            self.invalidate_verification("workspace changed");
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.workspace_root != new_root {
+            self.checkpoints = None;
+        }
         let mut sandbox_config = self.sandbox.as_ref().map(|sb| sb.config());
         if let Some(config) = sandbox_config.as_mut() {
             config.workspace_root = new_root.clone();
@@ -1068,6 +1164,9 @@ impl Agent {
             config.workspace = new_root.clone();
         }
 
+        if self.workspace_root != new_root {
+            self.clear_reads();
+        }
         self.workspace_root = new_root;
         self.invalidate_snapshot_authorizer();
         // Rebuild confinement against the new root while retaining custom
@@ -1279,6 +1378,19 @@ impl Agent {
         self.cache_stats.stats()
     }
 
+    fn record_usage(&mut self, usage: TokenUsage, estimated: bool) {
+        if !estimated {
+            self.cache_stats.record_tokens(usage);
+        }
+        self.session_cost
+            .record(&self.model, usage, &self.pricing_registry);
+        self.emit(Event::Usage {
+            model: self.model.clone(),
+            usage,
+            estimated,
+        });
+    }
+
     fn check_budget(&self) -> Option<String> {
         self.budget
             .as_ref()
@@ -1412,14 +1524,35 @@ impl Agent {
         self.messages.write().push(message);
     }
 
+    fn projected_history(&self) -> Vec<Message> {
+        let mut msgs = self.session.read().provider_messages();
+        if self.fold_tool_results {
+            let threshold = self.auto_compact_threshold();
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            if estimate_messages(&msgs) + system >= threshold - threshold / 4 {
+                crate::compaction::fold_old_outputs(&mut msgs);
+            }
+        }
+        msgs
+    }
+
     fn request_messages(&self) -> Vec<Message> {
-        let msgs = self.session.read().provider_messages();
+        let msgs = self.projected_history();
         let tokens = estimate_messages(&msgs);
-        if tokens >= self.auto_compact_threshold() {
-            project_compact(&msgs, &self.compaction_config()).messages
+        let config = self.compaction_config();
+        let messages = if tokens >= config.trigger_threshold {
+            project_compact(&msgs, &config).messages
         } else {
             msgs
+        };
+        // History can change even when the request doesn't need compaction.
+        if let Some(reads) = &self.reads {
+            reads.retain_visible(&messages);
         }
+        messages
     }
 
     /// Add request-only engine state as a suffix of a cloned transcript.
@@ -1428,13 +1561,14 @@ impl Agent {
     /// overlay never enters the session.
     fn request_messages_with_todo_state(&self) -> Vec<Message> {
         let mut messages = self.request_messages();
+        self.append_verification_state(&mut messages);
         if self.todo_config.is_none() {
             return messages;
         }
         let state = self.todo_state.read();
         let state = serde_json::to_string(&*state).unwrap_or_default();
         let overlay = format!(
-            "<engine_todo_state>\nCurrent engine-owned todo state. Treat this as authoritative and use the todo tool to update it.\n{state}\n</engine_todo_state>"
+            "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
         );
         messages.push(Message::user(overlay));
         messages
@@ -1442,6 +1576,18 @@ impl Agent {
 
     pub fn enable_cassette_replay(&mut self) {
         self.cassette_replay = true;
+    }
+
+    /// Queue steering without interrupting an assistant/tool-result pair. After
+    /// `prompt` returns, collect any unsent text before starting the next turn.
+    pub fn steering_handle(&self) -> SteeringHandle {
+        self.steering.clone()
+    }
+
+    /// Notify the host when sanitized steering enters a model request, even
+    /// if the provider fails before sending its first response event.
+    pub fn on_steering(&mut self, observer: impl Fn(String) + Send + Sync + 'static) {
+        self.steering_observer = Some(Box::new(observer));
     }
 
     pub fn session_handle(&self) -> Arc<RwLock<crate::session::Session>> {
@@ -1557,8 +1703,20 @@ impl Agent {
 
     /// Clear the live projection and the durable session log.
     pub fn clear_messages(&self) {
+        self.clear_reads();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(journal) = &self.checkpoints {
+            journal.clear();
+        }
+        self.steering.take_pending();
         self.messages.write().clear();
         self.session.write().clear();
+        if let Some(state) = &self.feedback {
+            *state.lock() = feedback::State::default();
+        }
+        if let Some(discovery) = &self.progressive_mcp {
+            discovery.clear();
+        }
     }
 
     /// Shared handle to the live message projection.
@@ -1636,19 +1794,33 @@ impl Agent {
     }
 
     fn compaction_config(&self) -> CompactionConfig {
-        if self.auto_compact_after == 0 {
+        let mut config = if self.auto_compact_after == 0 {
             let context_window = self.context_window();
             let reserve = context_window / 10;
             CompactionConfig::new(context_window, reserve, reserve)
         } else {
             let reserve = (self.auto_compact_after / 4).max(32);
             CompactionConfig::new(self.auto_compact_after + reserve, reserve, reserve)
+        };
+        if self.fold_tool_results {
+            let system = self
+                .system_prompt
+                .as_deref()
+                .map_or(0, crate::compaction::estimate_tokens);
+            config.trigger_threshold = config.trigger_threshold.saturating_sub(system);
+            config.keep_recent = config.keep_recent.min(config.trigger_threshold);
         }
+        config
     }
 
     /// Run a prompt through the agent loop.
     /// Streams events to subscribers, executes tools, cycles turns.
     pub async fn prompt(&mut self, text: &str) -> Result<(), AgentError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let checkpoint = self
+            .checkpoints
+            .as_mut()
+            .map(file_checkpoint::Journal::begin);
         #[cfg(feature = "script")]
         {
             self.script_run_id = uuid::Uuid::new_v4().to_string();
@@ -1687,6 +1859,8 @@ impl Agent {
         }
         #[cfg(feature = "script")]
         self.exec.wait_scripts_for(Some(&self.script_run_id)).await;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(checkpoint);
         if result.is_ok() {
             self.emit(Event::AgentEnd);
         }
@@ -1703,7 +1877,15 @@ impl Agent {
             context_window,
             auto_compact_at,
         });
-        if tokens >= auto_compact_at {
+        if tokens >= auto_compact_at
+            && (!self.fold_tool_results
+                || estimate_messages(&self.projected_history())
+                    + self
+                        .system_prompt
+                        .as_deref()
+                        .map_or(0, crate::compaction::estimate_tokens)
+                    >= auto_compact_at)
+        {
             self.compact("auto-compact before prompt");
         }
 
@@ -1718,7 +1900,6 @@ impl Agent {
         self.before_prompt_hooks(&safe_text).await;
 
         let mut tool_ctx = self.tool_context();
-        tool_ctx.provider = Some(provider.clone());
         tool_ctx.tools = Some(Arc::clone(&self.tools));
         let pending_scope = Arc::new(parking_lot::Mutex::new(None));
         tool_ctx.pending_scope = Some(Arc::clone(&pending_scope));
@@ -1760,13 +1941,10 @@ impl Agent {
 
             // Deliver results from backgrounded calls that finished since the
             // last model round, so this round sees them.
-            for (call, result) in background.reap_finished() {
-                let mut result = result;
-                self.spill_tool_result(&ctx, &mut result);
-                self.deliver_background_result(&call, &result);
+            for result in background.reap_finished() {
+                self.deliver_background_result(&ctx, result);
             }
 
-            let messages = self.request_messages_with_todo_state();
             let mut base_system =
                 turn::append_active_skills(self.system_prompt.clone(), active_skills.as_deref());
             if self.async_tools.enabled {
@@ -1808,8 +1986,11 @@ impl Agent {
                 system
             };
 
-            let tool_definitions = self.tools.definitions();
-            self.audit_prompt(&messages, &system, &tool_definitions);
+            let tool_definitions = self.model_tool_definitions();
+            #[cfg(feature = "providers")]
+            let mut messages = Vec::new();
+            #[cfg(not(feature = "providers"))]
+            let messages = self.request_messages_with_todo_state();
 
             #[cfg_attr(not(feature = "providers"), allow(unused_mut))]
             let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -1827,20 +2008,67 @@ impl Agent {
                 use crate::provider::StreamEvent;
                 use futures::StreamExt;
                 let mut attempts = 0;
-                let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
-                    self.model_registry
-                        .supports_reasoning_effort_for(provider.id(), &self.model)
-                });
                 'stream_attempt: loop {
+                    if attempts > 0 {
+                        if let Some(reason) = self.check_budget() {
+                            self.emit(Event::BudgetExceeded {
+                                reason: reason.clone(),
+                            });
+                            return Err(AgentError::BudgetExceeded(reason));
+                        }
+                    }
                     let result = ctx
                         .cancellation
-                        .run(provider.stream(
-                            &messages,
-                            &system,
-                            &self.model,
-                            &tool_definitions,
-                            reasoning_effort,
-                        ))
+                        .run(async {
+                            // Cancellation can skip this poll entirely. Commit steering only
+                            // here, and reuse the same request for transient retries.
+                            if attempts == 0 {
+                                let warning = match &self.reads {
+                                    Some(reads) => reads.stale_warning().await,
+                                    None => None,
+                                };
+                                if warning.is_some() {
+                                    self.invalidate_verification("external edit");
+                                }
+                                if iteration > 0 {
+                                    for text in self.steering.take_pending() {
+                                        self.record_message(Message::user(text.clone()));
+                                        if let Some(observer) = &self.steering_observer {
+                                            observer(text);
+                                        }
+                                    }
+                                }
+                                messages = self.request_messages_with_todo_state();
+                                if let Some(warning) = warning {
+                                    messages.push(Message::user(warning));
+                                }
+                                let remaining = self.max_tool_iterations - iteration;
+                                if self.feedback.is_some() && remaining <= 10 {
+                                    let guidance = if remaining == 1 {
+                                        "This is the final response. Report verified results and unfinished work without calling tools."
+                                    } else {
+                                        "Prioritize requested deliverables and verification. Reserve the last response for the user."
+                                    };
+                                    messages.push(Message::user(format!(
+                                        "[engine budget] Model responses left, including this one: {remaining}. {guidance}"
+                                    )));
+                                }
+                                self.audit_prompt(&messages, &system, &tool_definitions);
+                            }
+                            let reasoning_effort = self.reasoning_effort.as_deref().filter(|_| {
+                                self.model_registry
+                                    .supports_reasoning_effort_for(provider.id(), &self.model)
+                            });
+                            provider
+                                .stream(
+                                    &messages,
+                                    &system,
+                                    &self.model,
+                                    &tool_definitions,
+                                    reasoning_effort,
+                                )
+                                .await
+                        })
                         .await
                         .map_err(|_| AgentError::Cancelled)?;
                     let mut stream = match result {
@@ -1900,6 +2128,12 @@ impl Agent {
                                 if !tool_calls.is_empty() {
                                     break 'stream_attempt;
                                 }
+                                // These attempts bypass normal completion accounting.
+                                // Consume their last usage snapshot before returning or
+                                // retrying so the next attempt cannot inherit it.
+                                if let Some(usage) = provider_usage.take() {
+                                    self.record_usage(usage, false);
+                                }
                                 if e.is_transient() && attempts < 2 {
                                     attempts += 1;
                                     assistant_content.clear();
@@ -1920,7 +2154,8 @@ impl Agent {
 
             #[cfg(not(feature = "providers"))]
             {
-                let _ = (&provider, &messages, &system);
+                self.audit_prompt(&messages, &system, &tool_definitions);
+                let _ = &provider;
                 assistant_content =
                     "[providers feature not enabled — enable with --features providers]"
                         .to_string();
@@ -1956,16 +2191,7 @@ impl Agent {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
             });
-            if !estimated {
-                self.cache_stats.record_tokens(usage);
-            }
-            self.session_cost
-                .record(&self.model, usage, &self.pricing_registry);
-            self.emit(Event::Usage {
-                model: self.model.clone(),
-                usage,
-                estimated,
-            });
+            self.record_usage(usage, estimated);
             self.emit(Event::ContextUsage {
                 used_tokens: self.context_tokens(),
                 context_window,
@@ -1984,10 +2210,8 @@ impl Agent {
                 // deliver their results, and give the model one more round to
                 // react before actually completing.
                 if !background.is_empty() {
-                    for (call, result) in background.drain_all().await {
-                        let mut result = result;
-                        self.spill_tool_result(&ctx, &mut result);
-                        self.deliver_background_result(&call, &result);
+                    for result in background.drain_all().await {
+                        self.deliver_background_result(&ctx, result);
                     }
                     continue;
                 }
@@ -2131,6 +2355,16 @@ impl Agent {
                     self.emit(Event::PlanDecided {
                         decision: decision.clone(),
                     });
+                    if !matches!(decision, PlanDecision::Approve) {
+                        for call in &tool_calls {
+                            let result = ToolResult::err(
+                                &call.id,
+                                "Error: tool not run because the plan was not approved.",
+                            );
+                            self.record_message(Message::tool(&result.id, &result.content));
+                            self.emit(Event::ToolExecutionEnd(result));
+                        }
+                    }
                     match decision {
                         PlanDecision::Approve => {
                             plan_approved = true;
@@ -2175,13 +2409,11 @@ impl Agent {
                     self.emit(Event::TodoUpdated { todos: update });
                 }
             }
-            for result in &results {
-                #[cfg(feature = "zkr-memory")]
-                {
-                    tool_error_seen |= result.is_error;
-                }
-                self.record_message(Message::tool(&result.id, &result.content));
+            #[cfg(feature = "zkr-memory")]
+            {
+                tool_error_seen |= results.iter().any(|result| result.is_error);
             }
+            self.deliver_tool_results(&results, &mut background);
             if let Some(scope) = pending_scope.lock().take() {
                 self.set_scope(scope);
             }
@@ -2295,7 +2527,14 @@ impl Agent {
 
     fn apply_before_tool_hooks(&self, call: &ToolCall) -> Result<ToolCall, String> {
         match &self.hooks {
-            Some(hooks) => hooks.run_before_tool(call),
+            Some(hooks) => hooks.run_before_tool(call).inspect_err(|_| {
+                if call.name == progressive_mcp::NAME && !self.tools.contains(progressive_mcp::NAME)
+                {
+                    if let Some(discovery) = &self.progressive_mcp {
+                        discovery.record_veto();
+                    }
+                }
+            }),
             None => Ok(call.clone()),
         }
     }
@@ -2313,7 +2552,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
     ) -> Vec<ToolResult> {
-        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled)
+        self.execute_tools_inner(calls, ctx, background, self.async_tools.enabled, None)
             .await
     }
 
@@ -2325,9 +2564,10 @@ impl Agent {
         &self,
         calls: &[ToolCall],
         ctx: &Arc<ToolContext>,
+        staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let mut background = BackgroundQueue::new();
-        self.execute_tools_inner(calls, ctx, &mut background, false)
+        self.execute_tools_inner(calls, ctx, &mut background, false, staged)
             .await
     }
 
@@ -2337,6 +2577,7 @@ impl Agent {
         ctx: &Arc<ToolContext>,
         background: &mut BackgroundQueue,
         allow_hedge: bool,
+        mut staged: Option<&mut reads::PipelineReads>,
     ) -> Vec<ToolResult> {
         let classified: Vec<(String, String, ToolEffect)> = calls
             .iter()
@@ -2361,6 +2602,7 @@ impl Agent {
             })
             .collect();
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
+        let mut edits = feedback::Edits::default();
         let mut cancelled = false;
 
         for batch in batches {
@@ -2369,6 +2611,7 @@ impl Agent {
             struct BatchTask {
                 idx: usize,
                 call: ToolCall,
+                capture: Option<feedback::CaptureSlot>,
                 handle: tokio::task::JoinHandle<()>,
                 rx: tokio::sync::mpsc::Receiver<(ToolCall, ToolResult)>,
             }
@@ -2382,7 +2625,13 @@ impl Agent {
                 // every step observes its inputs' completed results.
                 if normalize_tool_name(&original.name) == "tool_pipeline" {
                     self.emit(Event::ToolExecutionStart(redact_tool_call(original)));
-                    let (call, result) = self.execute_single_tool(original, ctx).await;
+                    let destination = self
+                        .reads
+                        .as_ref()
+                        .map(|live| background.stage_reads(idx, live));
+                    let (call, result) = self
+                        .execute_single_tool_into(original, ctx, destination)
+                        .await;
                     if result.requires_approval() {
                         self.emit(Event::ApprovalRequired(
                             crate::permissions::ApprovalRequest::from_call(
@@ -2420,6 +2669,20 @@ impl Agent {
                     continue;
                 }
                 let ctx = Arc::clone(ctx);
+                let synthetic = self.progressive_mcp.is_some()
+                    && progressive_mcp::is_synthetic(&self.tools, normalize_tool_name(&call.name));
+                let capture = if self.feedback.is_some() && !synthetic {
+                    // A failed or cancelled process may still have changed the workspace.
+                    match self.tools.effect_of(normalize_tool_name(&call.name)) {
+                        ToolEffect::Process => self.invalidate_verification("process"),
+                        ToolEffect::Write => self.invalidate_verification("edit"),
+                        _ => (),
+                    }
+                    (!hedgeable[idx]).then(feedback::CaptureSlot::default)
+                } else {
+                    None
+                };
+                let dispatch_capture = capture.clone();
                 #[cfg(feature = "script")]
                 let (ctx, script_dispatch) = if normalize_tool_name(&call.name) == "script" {
                     let lease = self.exec.reserve_script_for(Some(&self.script_run_id));
@@ -2435,13 +2698,26 @@ impl Agent {
                 let tools = Arc::clone(&self.tools);
                 let policy = self.policy.clone();
                 let scope_profile = self.scope_profile.clone();
+                let discovery_scope = self.scope;
                 let approver = self.approver.clone();
                 let async_approver = self.async_approver.clone();
                 let authorizer = self.authorizer.clone();
                 let tool_cache = self.tool_cache.clone();
+                // Writes only see prior deliveries. Pipeline steps have an
+                // additional selection boundary before the outer delivery.
+                let reads = match (&self.reads, normalize_tool_name(&call.name)) {
+                    (Some(live), "read") => Some(match staged.as_deref_mut() {
+                        Some(steps) => steps.entry(original.id.clone()).or_default().clone(),
+                        None => background.stage_reads(idx, live),
+                    }),
+                    _ => self.reads.clone(),
+                };
                 let extra_allowed_tools = self.extra_allowed_tools.clone();
+                let discovery = self.progressive_mcp.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let task_call = call.clone();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let checkpoint = self.checkpoints.as_ref().and_then(|j| j.active.clone());
                 let handle = tokio::spawn(async move {
                     #[cfg(feature = "script")]
                     let _script_dispatch = script_dispatch;
@@ -2453,9 +2729,15 @@ impl Agent {
                         approver.clone(),
                         async_approver.as_deref(),
                         &tool_cache,
+                        reads,
                         &task_call,
                         &ctx,
                         &extra_allowed_tools,
+                        dispatch_capture,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        checkpoint,
+                        discovery.as_deref(),
+                        discovery_scope,
                     )
                     .await;
                     let _ = tx.send((task_call, result)).await;
@@ -2463,6 +2745,7 @@ impl Agent {
                 tasks.push(BatchTask {
                     idx,
                     call,
+                    capture,
                     handle,
                     rx,
                 });
@@ -2475,8 +2758,7 @@ impl Agent {
                         .run(tokio::time::timeout(sync_window, task.rx.recv()))
                         .await
                     {
-                        // Window elapsed: leave the task running, hand the
-                        // model a placeholder, queue the call for delivery.
+                        // Leave the task running until the callset settles.
                         Ok(Err(_elapsed)) => None,
                         // Turn cancelled: stop the whole batch. Anything
                         // already queued is aborted when the queue drops.
@@ -2511,7 +2793,16 @@ impl Agent {
                                 ),
                             ));
                         }
-                        self.emit(Event::ToolExecutionEnd(result.clone()));
+                        let capture = task.capture.and_then(|slot| slot.lock().take());
+                        if !self.apply_feedback(
+                            capture,
+                            &mut edits,
+                            task.idx,
+                            &mut result,
+                            &results,
+                        ) {
+                            self.emit(Event::ToolExecutionEnd(result.clone()));
+                        }
                         results[task.idx] = Some(result);
                     }
                     Some(Err(reason)) => {
@@ -2520,12 +2811,9 @@ impl Agent {
                         results[task.idx] = Some(result);
                     }
                     None => {
-                        let placeholder = background_placeholder(&task.call);
-                        self.emit(Event::ToolExecutionEnd(placeholder.clone()));
-                        self.emit(Event::ToolBackgrounded(redact_tool_call(&task.call)));
-                        results[task.idx] = Some(placeholder);
                         background.push(BackgroundCall {
                             call: task.call,
+                            reads: None,
                             open_slot: Some(task.idx),
                             handle: task.handle,
                             rx: task.rx,
@@ -2538,15 +2826,23 @@ impl Agent {
             }
         }
 
-        // A hedged call may have finished while later batches ran: swap its
-        // placeholder back out for the real result before anything is
-        // recorded, then freeze the remaining slots for message delivery.
-        for (slot, result) in background.reclaim_open() {
-            let mut result = result;
+        edits.finish(self, &mut results).await;
+
+        // Hosts persist ToolExecutionEnd. Only emit it once the slot is final.
+        for (slot, mut result) in background.reclaim_open() {
             self.spill_tool_result(ctx, &mut result);
+            self.emit(Event::ToolExecutionEnd(result.clone()));
             results[slot] = Some(result);
         }
-        background.close_open_slots();
+        for pending in &mut background.calls {
+            if let Some(slot) = pending.open_slot.take() {
+                pending.reads = background.inline_reads.remove(&slot);
+                let placeholder = background_placeholder(&pending.call);
+                self.emit(Event::ToolExecutionEnd(placeholder.clone()));
+                self.emit(Event::ToolBackgrounded(redact_tool_call(&pending.call)));
+                results[slot] = Some(placeholder);
+            }
+        }
 
         results
             .into_iter()
@@ -2574,27 +2870,60 @@ impl Agent {
         None
     }
 
+    fn deliver_tool_results(&self, results: &[ToolResult], background: &mut BackgroundQueue) {
+        for (slot, result) in results.iter().enumerate() {
+            self.record_message(Message::tool(&result.id, &result.content));
+            if let (Some(live), Some(stage)) = (&self.reads, background.inline_reads.remove(&slot))
+            {
+                if !result.is_error && result.spill.is_none() {
+                    live.publish(&stage, &result.id, &result.content);
+                }
+            }
+        }
+    }
+
     /// Record a finished background call's result and tell the model.
-    fn deliver_background_result(&self, call: &ToolCall, result: &ToolResult) {
+    fn deliver_background_result(
+        &self,
+        ctx: &ToolContext,
+        (call, mut result, stage): BackgroundResult,
+    ) {
+        self.spill_tool_result(ctx, &mut result);
         let tool = normalize_tool_name(&call.name).to_string();
         let status = if result.is_error { "error" } else { "done" };
-        let message = Message::user(format!(
+        let content = format!(
             "<background_result call=\"{}\" tool=\"{}\" status=\"{}\">\n{}\n</background_result>",
             call.id, tool, status, result.content
-        ));
-        self.record_message(message);
+        );
+        self.record_message(Message::user(&content));
+        if let (Some(live), Some(stage)) = (&self.reads, stage) {
+            if !result.is_error && result.spill.is_none() {
+                live.publish(&stage, "", &content);
+            }
+        }
         self.emit(Event::BackgroundResultArrived {
-            call: redact_tool_call(call),
+            call: redact_tool_call(&call),
             is_error: result.is_error,
         });
     }
 
-    /// Execute one call synchronously: hooks, write-path schedule, pipeline
-    /// dispatch, spill bound, policy/approvals.
+    #[cfg(test)]
     async fn execute_single_tool(
         &self,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
+    ) -> (ToolCall, ToolResult) {
+        self.execute_single_tool_into(call, ctx, self.reads.clone())
+            .await
+    }
+
+    /// Execute one call synchronously: hooks, write-path schedule, pipeline
+    /// dispatch, spill bound, policy/approvals.
+    async fn execute_single_tool_into(
+        &self,
+        call: &ToolCall,
+        ctx: &Arc<ToolContext>,
+        destination: Option<Arc<reads::ReadTracker>>,
     ) -> (ToolCall, ToolResult) {
         let call = match self.apply_before_tool_hooks(call) {
             Ok(c) => c,
@@ -2619,13 +2948,21 @@ impl Agent {
             self.approver.clone(),
             self.async_approver.as_deref(),
             &self.tool_cache,
+            destination.clone(),
             &call,
             ctx,
             &self.extra_allowed_tools,
+            None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.checkpoints.as_ref().and_then(|j| j.active.clone()),
+            self.progressive_mcp.as_deref(),
+            self.scope,
         )
         .await;
         if normalize_tool_name(&call.name) == "tool_pipeline" && !result.is_error {
-            result = self.execute_tool_pipeline(&call, ctx).await;
+            result = self
+                .execute_tool_pipeline(&call, ctx, destination.as_deref())
+                .await;
         }
         self.spill_tool_result(ctx, &mut result);
         (call, result)
@@ -2686,9 +3023,16 @@ impl Agent {
         approver: Option<Arc<dyn Approver>>,
         async_approver: Option<&dyn AsyncApprover>,
         tool_cache: &Cache<String, ToolResult>,
+        reads: Option<Arc<reads::ReadTracker>>,
         call: &ToolCall,
         ctx: &Arc<ToolContext>,
         extra_allowed_tools: &[String],
+        capture: Option<feedback::CaptureSlot>,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] checkpoint: Option<
+            file_checkpoint::Turn,
+        >,
+        discovery: Option<&progressive_mcp::Discovery>,
+        discovery_scope: Scope,
     ) -> ToolResult {
         let resolved_name = normalize_tool_name(&call.name).to_string();
 
@@ -2701,18 +3045,41 @@ impl Agent {
             }
         }
 
+        let discovery = discovery.filter(|_| progressive_mcp::is_synthetic(tools, &resolved_name));
+        if discovery.is_some()
+            && !mode::tool_allowed_with_extra(
+                &mode::profile(discovery_scope),
+                extra_allowed_tools,
+                &resolved_name,
+            )
+        {
+            return ToolResult::err(
+                &call.id,
+                format!("tool not in scope {}: {resolved_name}", discovery_scope.name()),
+            );
+        }
+
+        // Tagged edits have their own executor but share the host's edit permission.
+        let permission = if resolved_name == "hashline_edit" {
+            if policy.denylist.contains(&resolved_name) {
+                return ToolResult::err(&call.id, "denied by policy");
+            }
+            "edit"
+        } else {
+            resolved_name.as_str()
+        };
         // Policy evaluate without Approver (pi: beforeToolCall is separate async gate).
         let mut decision = match authorizer {
             Some(auth) => auth.authorize(
                 policy,
-                &resolved_name,
+                permission,
                 &call.arguments,
                 None,
                 Some(ctx.workspace_root.as_path()),
             ),
             None => PolicyAuthorizer::new().authorize(
                 policy,
-                &resolved_name,
+                permission,
                 &call.arguments,
                 None,
                 Some(ctx.workspace_root.as_path()),
@@ -2721,13 +3088,13 @@ impl Agent {
         if decision == Decision::Ask {
             if let Some(asks) = &ctx.permission_asks {
                 asks.lock().push(PermissionAsk {
-                    tool: resolved_name.clone(),
+                    tool: permission.to_owned(),
                     paths: paths_from_args(&call.arguments),
                 });
             }
             let ask_call = ToolCall {
                 id: call.id.clone(),
-                name: resolved_name.clone(),
+                name: permission.to_owned(),
                 arguments: call.arguments.clone(),
             };
             if let Some(app) = async_approver {
@@ -2741,6 +3108,9 @@ impl Agent {
             }
         }
 
+        if let Some(discovery) = discovery.filter(|_| decision != Decision::Allow) {
+            discovery.record_veto();
+        }
         match decision {
             Decision::Deny => ToolResult::err(&call.id, "denied by policy"),
             Decision::Ask => {
@@ -2749,6 +3119,17 @@ impl Agent {
                 ToolResult::approval_required(&call.id)
             }
             Decision::Allow => {
+                if let Some(discovery) = discovery {
+                    let mut result = discovery.run(
+                        tools,
+                        discovery_scope,
+                        scope_profile,
+                        extra_allowed_tools,
+                        call,
+                    );
+                    result.content = crate::secrets::Redactor::new().redact(&result.content);
+                    return result;
+                }
                 let effect = tools.effect_of(&resolved_name);
                 let cache_key = format!(
                     "{}:{}:{}",
@@ -2756,7 +3137,9 @@ impl Agent {
                     resolved_name,
                     call.arguments
                 );
-                if effect == ToolEffect::Read {
+                // Tracked reads must observe disk and refresh hashline visibility.
+                let tracked_read = reads.is_some() && resolved_name == "read";
+                if effect == ToolEffect::Read && !tracked_read {
                     if let Some(cached) = tool_cache.get(&cache_key).await {
                         debug!("tool cache hit: {}", resolved_name);
                         return ToolResult::ok(&call.id, cached.content);
@@ -2771,7 +3154,16 @@ impl Agent {
                     // dispatches the bounded declarative plan below.
                     ToolResult::ok(&call.id, "")
                 } else {
-                    match tools.execute(&resolved_name, ctx, &call.arguments).await {
+                    let execute = tools.execute(&resolved_name, ctx, &call.arguments);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let execute = file_checkpoint::CURRENT.scope(checkpoint, execute);
+                    let reads = reads.map(|tracker| (tracker, call.id.clone()));
+                    let dispatch = reads::ACTIVE.scope(reads, execute);
+                    let output = match capture {
+                        Some(slot) => feedback::CAPTURE.scope(slot, dispatch).await,
+                        None => dispatch.await,
+                    };
+                    match output {
                         Some(r) => r,
                         None => ToolResult::err(&call.id, format!("unknown tool: {}", call.name)),
                     }
@@ -2783,13 +3175,13 @@ impl Agent {
 
                 if !result.is_error {
                     match effect {
-                        ToolEffect::Read => {
+                        ToolEffect::Read if !tracked_read => {
                             tool_cache.insert(cache_key, result.clone()).await;
                         }
                         ToolEffect::Write | ToolEffect::Process => {
                             tool_cache.invalidate_all();
                         }
-                        ToolEffect::Network => {}
+                        ToolEffect::Read | ToolEffect::Network => {}
                     }
                 }
 
@@ -2819,6 +3211,7 @@ impl Agent {
             return;
         }
         let archived_ids = self.session.read().ids_matching(&proj.archived);
+        self.clear_reads();
         let artifact_reference = self.archive_raven(&proj.archived);
         let summary = if proj.summary.is_empty() {
             String::new()
@@ -2826,6 +3219,7 @@ impl Agent {
             format!("[context compacted] {}", proj.summary)
         };
         let summary = compacted_history_note(summary, artifact_reference.as_deref());
+        self.invalidate_verification("compaction");
         self.session
             .write()
             .record_projection(crate::session::SessionProjection {
@@ -2858,8 +3252,12 @@ impl Agent {
         {
             tool_ctx.script_run_id = Some(self.script_run_id.clone());
         }
-        tool_ctx.provider = self.provider.clone();
+        tool_ctx.provider = self
+            .subagent_provider
+            .clone()
+            .or_else(|| self.provider.clone());
         tool_ctx.tools = Some(Arc::clone(&self.tools));
+        tool_ctx.session_messages = Some(self.messages_handle());
         tool_ctx.os_sandbox_required = self.policy.enable_os_sandbox && self.os_sandbox.is_none();
         tool_ctx.cancellation = self.turn_cancellation.reset();
         tool_ctx.hashline_sight = Arc::clone(&self.hashline_sight);
@@ -3134,6 +3532,7 @@ impl Agent {
         let removed_end = (system_end + result.removed_count).min(snapshot.len());
         let archived = snapshot[system_end..removed_end].to_vec();
         let archived_ids = self.session.read().ids_matching(&archived);
+        self.clear_reads();
         let artifact_reference = self.archive_raven(&archived);
         let summary = compacted_history_note(
             format!(
@@ -3142,6 +3541,7 @@ impl Agent {
             ),
             artifact_reference.as_deref(),
         );
+        self.invalidate_verification("compaction");
         self.session
             .write()
             .record_projection(crate::session::SessionProjection {
@@ -3273,6 +3673,26 @@ fn workspace_hash(root: &std::path::Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+impl Default for Agent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("provider error: {0}")]
+    Provider(String),
+    #[error("tool error: {0}")]
+    Tool(String),
+    #[error("no provider configured")]
+    NoProvider,
+    #[error("agent cancelled")]
+    Cancelled,
+    #[error("budget exceeded: {0}")]
+    BudgetExceeded(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3281,6 +3701,170 @@ mod tests {
     use crate::models::ModelInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[cfg(feature = "providers")]
+    mod stream_usage {
+        use super::*;
+        use crate::provider::{ProviderError, StreamEvent, StreamResult};
+        use std::collections::VecDeque;
+
+        type Attempt = Vec<Result<StreamEvent, ProviderError>>;
+
+        struct ScriptedProvider {
+            attempts: parking_lot::Mutex<VecDeque<Attempt>>,
+            trace: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ScriptedProvider {
+            fn id(&self) -> &str {
+                "stream-usage-test"
+            }
+
+            fn name(&self) -> &str {
+                self.id()
+            }
+
+            async fn stream(
+                &self,
+                _messages: &[Message],
+                _system: &Option<String>,
+                _model: &str,
+                _tools: &[serde_json::Value],
+                _reasoning_effort: Option<&str>,
+            ) -> Result<StreamResult, ProviderError> {
+                self.trace.lock().push("request");
+                let attempt = self.attempts.lock().pop_front().expect("unexpected retry");
+                Ok(Box::new(futures::stream::iter(attempt)))
+            }
+        }
+
+        fn agent(attempts: Vec<Attempt>) -> (Agent, Arc<parking_lot::Mutex<Vec<&'static str>>>) {
+            let trace = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let mut agent = Agent::new();
+            agent.set_model("gpt-4o");
+            agent.async_tools.enabled = false;
+            agent.set_provider(Arc::new(ScriptedProvider {
+                attempts: parking_lot::Mutex::new(attempts.into()),
+                trace: Arc::clone(&trace),
+            }));
+            let sink = Arc::clone(&trace);
+            agent.subscribe(move |event| match event {
+                Event::Usage { estimated, .. } => {
+                    sink.lock()
+                        .push(if *estimated { "estimated" } else { "actual" })
+                }
+                Event::MessageEnd { .. } => sink.lock().push("message_end"),
+                Event::AgentEnd => sink.lock().push("agent_end"),
+                Event::BudgetExceeded { .. } => sink.lock().push("budget"),
+                _ => (),
+            });
+            (agent, trace)
+        }
+
+        fn usage(input_tokens: usize) -> Result<StreamEvent, ProviderError> {
+            Ok(StreamEvent::Usage(TokenUsage {
+                input_tokens,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cache_write_tokens: 40,
+            }))
+        }
+
+        fn failed(input_tokens: usize) -> Attempt {
+            vec![
+                usage(input_tokens),
+                Err(ProviderError::Http("reset".into())),
+            ]
+        }
+
+        #[tokio::test]
+        async fn errors_record_actual_usage_once_without_completing_message() {
+            for retry in [false, true] {
+                let attempts = if retry {
+                    vec![failed(100), failed(200), failed(300)]
+                } else {
+                    vec![vec![
+                        usage(50),
+                        usage(100),
+                        Err(ProviderError::Api("incomplete response".into())),
+                    ]]
+                };
+                let (mut agent, trace) = agent(attempts);
+                assert!(matches!(
+                    agent.prompt("hello").await,
+                    Err(AgentError::Provider(_))
+                ));
+                let calls = if retry { 3 } else { 1 };
+                assert_eq!(*trace.lock(), ["request", "actual"].repeat(calls));
+                assert_eq!(agent.session_cost.turn_count(), calls);
+                assert_eq!(
+                    agent.session_cost.total_input_tokens(),
+                    if retry { 600 } else { 100 }
+                );
+                assert_eq!(agent.session_cost.total_output_tokens(), calls * 20);
+                assert_eq!(agent.cache_stats().cache_read_tokens, calls * 30);
+                assert_eq!(agent.cache_stats().cache_write_tokens, calls * 40);
+                assert!(agent.total_cost() > 0.0);
+                assert_eq!(agent.request_messages().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn retry_accounts_before_request_without_reusing_stale_usage() {
+            for actual in [false, true] {
+                let mut completion = vec![Ok(StreamEvent::Delta("done".into()))];
+                if actual {
+                    completion.push(usage(200));
+                }
+                completion.push(Ok(StreamEvent::Done));
+                let (mut agent, trace) = agent(vec![failed(100), completion]);
+                agent.prompt("hello").await.unwrap();
+                assert_eq!(
+                    *trace.lock(),
+                    [
+                        "request",
+                        "actual",
+                        "request",
+                        "message_end",
+                        if actual { "actual" } else { "estimated" },
+                        "agent_end"
+                    ]
+                );
+                assert_eq!(agent.session_cost.turn_count(), 2);
+                let entries = agent.session_cost.entries();
+                assert_eq!(entries[0].usage.input_tokens, 100);
+                assert_eq!(
+                    entries[1].usage.input_tokens,
+                    if actual {
+                        200
+                    } else {
+                        estimate_messages(&[Message::user("hello")])
+                    }
+                );
+                assert_eq!(
+                    agent.cache_stats().cache_read_tokens,
+                    if actual { 60 } else { 30 }
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_usage_exhausting_budget_prevents_retry() {
+            let (mut agent, trace) = agent(vec![failed(1_000_000)]);
+            agent.set_budget(AgentBudget {
+                max_cost: Some(0.01),
+                ..Default::default()
+            });
+            assert!(matches!(
+                agent.prompt("hello").await,
+                Err(AgentError::BudgetExceeded(_))
+            ));
+            assert_eq!(*trace.lock(), ["request", "actual", "budget"]);
+            assert_eq!(agent.session_cost.turn_count(), 1);
+            assert_eq!(agent.session_cost.total_input_tokens(), 1_000_000);
+        }
+    }
 
     static PARALLEL_DELAY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -3409,6 +3993,35 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn feedback_reaches_next_provider_turn_as_tool_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_feedback_enabled(true);
+        agent.set_policy(Policy::full_access());
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        agent.set_provider(Arc::new(AsyncTurnProvider {
+            call: ToolCall {
+                id: "write-json".into(),
+                name: "write".into(),
+                arguments: serde_json::json!({"path":"data.json", "content":"["}).to_string(),
+            },
+            rounds: Arc::new(AtomicUsize::new(0)),
+            seen: seen.clone(),
+        }));
+        agent.prompt("write json").await.unwrap();
+        let messages = agent.request_messages();
+        let result = messages.iter().find(|m| m.role == Role::Tool).unwrap();
+        assert_eq!(result.tool_call_id.as_deref(), Some("write-json"));
+        assert!(result.content.contains("\"status\":\"error\""));
+        assert!(seen.lock()[1].contains(&result.content));
+    }
+
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn slow_call_backgrounds_then_delivers_result() {
@@ -3471,6 +4084,167 @@ mod tests {
         let events = events.lock();
         assert!(events.contains(&"backgrounded".to_string()));
         assert!(events.contains(&"arrived:false".to_string()));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn earlier_background_result_survives_later_callset() {
+        struct RecordingProvider {
+            requests: Arc<parking_lot::Mutex<Vec<Vec<Message>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for RecordingProvider {
+            fn id(&self) -> &str {
+                "cross-callset"
+            }
+
+            fn name(&self) -> &str {
+                "cross-callset"
+            }
+
+            async fn stream(
+                &self,
+                messages: &[Message],
+                _system: &Option<String>,
+                _model: &str,
+                _tools: &[serde_json::Value],
+                _reasoning_effort: Option<&str>,
+            ) -> Result<crate::provider::StreamResult, crate::provider::ProviderError> {
+                use crate::provider::StreamEvent;
+                let mut requests = self.requests.lock();
+                let round = requests.len();
+                requests.push(messages.to_vec());
+                let events = match round {
+                    0 | 1 => vec![
+                        Ok(StreamEvent::ToolCall(ToolCall {
+                            id: ["oracle_call", "release_call"][round].into(),
+                            name: ["oracle", "release_oracle"][round].into(),
+                            arguments: "{}".into(),
+                        })),
+                        Ok(StreamEvent::Done),
+                    ],
+                    _ => vec![
+                        Ok(StreamEvent::Delta("All done.".into())),
+                        Ok(StreamEvent::Done),
+                    ],
+                };
+                Ok(Box::new(futures::stream::iter(events)))
+            }
+        }
+
+        for is_error in [false, true] {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let finished = Arc::new(tokio::sync::Notify::new());
+            let registry = ToolRegistry::new();
+            let oracle_release = Arc::clone(&release);
+            let oracle_finished = Arc::clone(&finished);
+            let body = if is_error {
+                "oracle failed: upstream unavailable"
+            } else {
+                "oracle actual answer: forty-two"
+            };
+            registry.register(
+                ToolDefinition::new_boxed(
+                    "oracle",
+                    "blocked oracle",
+                    "{}",
+                    Box::new(move |_, _| {
+                        let release = Arc::clone(&oracle_release);
+                        let finished = Arc::clone(&oracle_finished);
+                        Box::pin(async move {
+                            release.notified().await;
+                            finished.notify_one();
+                            if is_error {
+                                ToolResult::err("", body)
+                            } else {
+                                ToolResult::ok("", body)
+                            }
+                        })
+                    }),
+                )
+                .with_effect(ToolEffect::Network),
+            );
+            registry.register(
+                ToolDefinition::new_boxed(
+                    "release_oracle",
+                    "release and await oracle",
+                    "{}",
+                    Box::new(move |_, _| {
+                        let release = Arc::clone(&release);
+                        let finished = Arc::clone(&finished);
+                        Box::pin(async move {
+                            release.notify_one();
+                            finished.notified().await;
+                            // On this single-thread runtime the Network oracle
+                            // returns and sends its result without another yield
+                            // before this waiter can resume.
+                            ToolResult::ok("", "later synchronous result")
+                        })
+                    }),
+                )
+                .with_effect(ToolEffect::Process),
+            );
+            let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&events);
+            let mut agent = Agent::new();
+            agent.set_policy(Policy::full_access());
+            agent.set_tools(registry);
+            agent.async_tools.sync_window = Duration::from_millis(1);
+            agent.set_provider(Arc::new(RecordingProvider {
+                requests: Arc::clone(&requests),
+            }));
+            agent.subscribe(move |event| sink.lock().push(event.clone()));
+            tokio::time::timeout(Duration::from_secs(5), agent.prompt("consult the oracle"))
+                .await
+                .expect("prompt must finish")
+                .unwrap();
+
+            let requests = requests.lock();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].iter().any(|m| m.role == Role::Tool
+                && m.tool_call_id.as_deref() == Some("oracle_call")
+                && m.content.contains("[running in background]")));
+            assert!(requests[2].iter().any(|m| m.role == Role::Tool
+                && m.tool_call_id.as_deref() == Some("release_call")
+                && m.content == "later synchronous result"));
+            let expected = format!(
+                "<background_result call=\"oracle_call\" tool=\"oracle\" status=\"{}\">\n{body}\n</background_result>",
+                if is_error { "error" } else { "done" }
+            );
+            assert_eq!(
+                requests[2]
+                    .iter()
+                    .filter(|m| m.role == Role::User && m.content == expected)
+                    .count(),
+                1,
+                "actual earlier background content must reach later inference (is_error={is_error})"
+            );
+            let events = events.lock();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event,
+                        Event::ToolBackgrounded(call) if call.id == "oracle_call"
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event,
+                        Event::BackgroundResultArrived { call, is_error: error }
+                            if call.id == "oracle_call" && *error == is_error
+                    ))
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|event| matches!(event,
+                Event::ToolBackgrounded(call) if call.id == "release_call"
+            )));
+        }
     }
 
     #[cfg(feature = "providers")]
@@ -3573,10 +4347,10 @@ mod tests {
         agent.async_tools.sync_window = Duration::from_millis(20);
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
-        agent.subscribe(move |event| {
-            if let Event::ToolBackgrounded(_) = event {
-                sink.lock().push("backgrounded".into());
-            }
+        agent.subscribe(move |event| match event {
+            Event::ToolExecutionEnd(result) => sink.lock().push(result.content.clone()),
+            Event::ToolBackgrounded(_) => sink.lock().push("backgrounded".into()),
+            _ => {}
         });
         let ctx = Arc::new(ToolContext::new("."));
         let calls = vec![ToolCall {
@@ -3594,7 +4368,86 @@ mod tests {
             "expected placeholder, got: {}",
             results[0].content
         );
-        assert!(events.lock().contains(&"backgrounded".to_string()));
+        assert_eq!(
+            *events.lock(),
+            [results[0].content.as_str(), "backgrounded"]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tools_reclaimed_read_emits_only_final_result() {
+        // The read cannot finish until the sync window expires and the
+        // serial batch starts. Keep that batch open until the read returns.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let registry = ToolRegistry::new();
+        for (name, effect) in [
+            ("lookup", ToolEffect::Read),
+            ("serial", ToolEffect::Process),
+        ] {
+            let release = release.clone();
+            let finished = finished.clone();
+            registry.register(
+                ToolDefinition::new_boxed(
+                    name,
+                    name,
+                    "{}",
+                    Box::new(move |_, _| {
+                        let release = release.clone();
+                        let finished = finished.clone();
+                        Box::pin(async move {
+                            if name == "lookup" {
+                                release.notified().await;
+                                finished.notify_one();
+                                ToolResult::ok("", "actual read output")
+                            } else {
+                                release.notify_one();
+                                finished.notified().await;
+                                ToolResult::ok("", "serial output")
+                            }
+                        })
+                    }),
+                )
+                .with_effect(effect),
+            );
+        }
+        let mut agent = Agent::new();
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        agent.subscribe(move |event| match event {
+            Event::ToolExecutionEnd(result) => {
+                sink.lock()
+                    .push((result.id.clone(), result.content.clone()));
+            }
+            Event::ToolBackgrounded(_) => panic!("reclaimed calls stay inline"),
+            _ => {}
+        });
+        let calls = ["lookup", "serial"].map(|name| ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        });
+        let ctx = Arc::new(ToolContext::new("."));
+        let mut background = BackgroundQueue::new();
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent.execute_tools(&calls, &ctx, &mut background),
+        )
+        .await
+        .unwrap();
+        assert!(background.is_empty());
+        assert_eq!(results[0].content, "actual read output");
+        let mut events = events.lock();
+        events.sort();
+        assert_eq!(
+            *events,
+            [
+                ("lookup".into(), "actual read output".into()),
+                ("serial".into(), "serial output".into()),
+            ]
+        );
     }
 
     #[cfg(feature = "providers")]
@@ -3635,6 +4488,47 @@ mod tests {
             !*backgrounded.lock(),
             "Write-effect calls must never be backgrounded"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_dispatches_tagged_edits_without_string_replacement_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let registry = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&registry);
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        let ctx = Arc::new(agent.tool_context());
+        let read = ToolCall {
+            id: "r".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"notes.txt","hashline":true}"#.into(),
+        };
+        let (_, result) = agent.execute_single_tool(&read, &ctx).await;
+        let tag = result.content.split_once('#').unwrap().1.split_once(']').unwrap().0;
+        let edit = ToolCall {
+            id: "e".into(),
+            name: "hashline_edit".into(),
+            arguments: serde_json::json!({"path":"notes.txt", "tag":tag, "script":"PUT 2: gamma\n"}).to_string(),
+        };
+        for denied in ["edit", "hashline_edit"] {
+            let mut policy = Policy::workspace_write();
+            policy.denylist.push(denied.into());
+            agent.set_policy(policy);
+            assert!(agent.execute_single_tool(&edit, &ctx).await.1.is_error);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
+        }
+        let mut policy = Policy::workspace_write();
+        policy.allowlist.push("edit".into());
+        agent.set_policy(policy);
+        let (_, result) = agent.execute_single_tool(&edit, &ctx).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
+        assert!(agent.execute_single_tool(&edit, &ctx).await.1.is_error);
+        assert_eq!(agent.hunk_log().read().len(), 1);
     }
 
     #[tokio::test]
@@ -3714,6 +4608,7 @@ mod tests {
                     },
                 ],
                 &ctx,
+                None,
             )
             .await;
         assert!(results.iter().all(|result| {
@@ -3908,6 +4803,7 @@ mod tests {
         agent.auto_compact_after = 50;
         for _ in 0..10 {
             agent.record_message(Message::user("x".repeat(100)));
+            agent.record_message(Message::assistant("reply"));
         }
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let received = Arc::clone(&events);
@@ -4299,6 +5195,133 @@ mod tests {
     }
 
     #[test]
+    fn fold_only_old_search_results_in_requests_under_pressure() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 6_000;
+        agent.append_message(Message::system("preserve"));
+        let output = "語".repeat(4_000);
+        for (id, name) in [
+            ("old", "code_intel"),
+            ("file", "read"),
+            ("recent", "bash"),
+            ("new", "ls"),
+        ] {
+            agent.append_message(Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            agent.append_message(Message::tool(
+                id,
+                if id == "old" {
+                    &output
+                } else {
+                    &output[..3000]
+                },
+            ));
+        }
+        let original = agent.session.read().provider_messages();
+        assert_eq!(agent.projected_history(), original);
+        agent.fold_tool_results = true;
+        let request = agent.request_messages();
+        assert_eq!(request[..2], original[..2]);
+        assert_eq!(request[2].tool_call_id.as_deref(), Some("old"));
+        assert!(request[2].content.contains("omitted"));
+        assert_eq!(request[3..], original[3..]);
+        assert_eq!(agent.session.read().provider_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.set_system_prompt("a".repeat(10_500));
+        assert_eq!(agent.request_messages(), request);
+        agent.auto_compact_after = 100_000;
+        assert_eq!(agent.request_messages(), original);
+        agent.auto_compact_after = 10_000;
+        agent.append_message(Message::user("q".repeat(10_000)));
+        let pruned = agent.request_messages();
+        assert!(estimate_messages(&pruned) + 3500 <= 10_000);
+        assert_eq!(pruned.last().unwrap().role, Role::User);
+    }
+
+    #[test]
+    fn request_caps_recent_history_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(2_700));
+        agent.append_message(Message::assistant("a".repeat(500)));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(latest.clone());
+        assert_eq!(estimate_messages(&agent.projected_history()), 200);
+        assert_eq!(agent.request_messages(), [latest]);
+    }
+
+    #[test]
+    fn compaction_reserves_both_host_and_session_system_tokens() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("h".repeat(2_700));
+        let prefix = Message::system("s".repeat(92));
+        let latest = Message::user("u".repeat(43));
+        agent.append_message(prefix.clone());
+        agent.append_message(Message::assistant("a".repeat(149)));
+        agent.append_message(latest.clone());
+        let history = agent.projected_history();
+        assert_eq!(estimate_messages(&history), 123);
+        assert_eq!(agent.request_messages(), [prefix, latest]);
+        let result = crate::compaction::compact_messages(&history, &agent.compaction_config());
+        assert_eq!(result.removed_count, 1);
+        assert_eq!(result.remaining_tokens, 63);
+    }
+
+    #[test]
+    fn request_preserves_oversized_tool_batch_after_system_reservation() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.fold_tool_results = true;
+        agent.set_system_prompt("s".repeat(1_800));
+        agent.append_message(Message::user("u".repeat(450)));
+        let batch = [
+            Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "x".into(),
+                    name: "noop".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            Message::tool("x", "r".repeat(1_290)),
+        ];
+        for message in &batch {
+            agent.append_message(message.clone());
+        }
+        assert_eq!(agent.request_messages(), batch);
+    }
+
+    #[test]
+    fn request_preserves_oversized_steering_without_output_folding() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.append_message(Message::user("u".repeat(2_200)));
+        agent.append_message(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "x".into(),
+                name: "noop".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        agent.append_message(Message::tool("x", "ok"));
+        let steer = Message::user("q".repeat(900));
+        agent.append_message(steer.clone());
+        assert_eq!(agent.request_messages(), std::slice::from_ref(&steer));
+        agent.append_message(Message::user("also"));
+        assert_eq!(agent.request_messages(), [steer, Message::user("also")]);
+    }
+
+    #[test]
     fn append_message_reaches_request_messages() {
         let agent = Agent::new();
         agent.append_message(Message::user("steer"));
@@ -4327,6 +5350,7 @@ mod tests {
     struct SteeringProvider {
         session: Arc<RwLock<crate::session::Session>>,
         live: Arc<RwLock<Vec<Message>>>,
+        steering: SteeringHandle,
         calls: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
     }
 
@@ -4359,6 +5383,7 @@ mod tests {
                 let steer = Message::user("steer");
                 self.session.write().append_message(&steer);
                 self.live.write().push(steer);
+                self.steering.push("after tools".into());
                 Ok(Box::new(futures::stream::iter([
                     Ok(crate::provider::StreamEvent::ToolCall(ToolCall {
                         id: "call_1".into(),
@@ -4368,11 +5393,81 @@ mod tests {
                     Ok(crate::provider::StreamEvent::Done),
                 ])))
             } else {
+                self.steering.push("next prompt".into());
                 Ok(Box::new(futures::stream::iter([Ok(
                     crate::provider::StreamEvent::Done,
                 )])))
             }
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_during_tool_preserves_pending_steering() {
+        let mut agent = Agent::new();
+        let cancellation = agent.cancellation_handle();
+        let registry = ToolRegistry::new();
+        registry.register(
+            ToolDefinition::new_boxed(
+                "noop",
+                "noop",
+                "{}",
+                Box::new(move |_ctx, _args| {
+                    cancellation.cancel();
+                    Box::pin(async { ToolResult::ok("call_1", "ok") })
+                }),
+            )
+            .with_effect(ToolEffect::Read),
+        );
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(SteeringProvider {
+            session: agent.session_handle(),
+            live: agent.messages_handle(),
+            steering: agent.steering_handle(),
+            calls: Default::default(),
+        }));
+
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(agent.steering_handle().take_pending(), ["after tools"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "after tools"));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn cancellation_at_message_start_keeps_unsent_steering() {
+        let (mut agent, _, calls) = looping_agent(1);
+        let cancellation = agent.cancellation_handle();
+        let steering = agent.steering_handle();
+        let starts = AtomicUsize::new(0);
+        agent.subscribe(move |event| {
+            if let Event::MessageStart {
+                role: Role::Assistant,
+            } = event
+            {
+                match starts.fetch_add(1, Ordering::SeqCst) {
+                    0 => steering.push("queued".into()),
+                    1 => cancellation.cancel(),
+                    _ => (),
+                }
+            }
+        });
+        assert!(matches!(
+            agent.prompt("hello").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.steering_handle().take_pending(), ["queued"]);
+        assert!(!agent
+            .request_messages()
+            .iter()
+            .any(|m| m.content == "queued"));
     }
 
     #[cfg(feature = "providers")]
@@ -4395,12 +5490,15 @@ mod tests {
         agent.set_provider(Arc::new(SteeringProvider {
             session: agent.session_handle(),
             live: agent.messages_handle(),
+            steering: agent.steering_handle(),
             calls: Arc::clone(&calls),
         }));
         agent.prompt("hello").await.unwrap();
         let calls = calls.lock();
         assert!(calls.len() >= 2, "expected a second tool iteration");
         assert!(!calls[0].iter().any(|c| c == "steer"));
+        assert!(calls[1].ends_with(&["ok".into(), "after tools".into()]));
+        assert_eq!(agent.steering_handle().take_pending(), ["next prompt"]);
         assert!(
             calls[1].iter().any(|c| c == "steer"),
             "mid-turn append_message not observed on the next iteration: {:?}",
@@ -4464,6 +5562,24 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn feedback_counts_down_to_final_reply_without_persisting_budget() {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut agent = Agent::new();
+        agent.set_feedback_enabled(true);
+        agent.max_tool_iterations = 2;
+        agent.set_provider(Arc::new(TodoOverlayProvider {
+            requests: Arc::clone(&requests),
+        }));
+        agent.prompt("finish the task").await.unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].last().unwrap().content.contains("this one: 2."));
+        assert!(requests[1].last().unwrap().content.contains("this one: 1. This is the final response"));
+        assert!(agent.request_messages().iter().all(|m| !m.content.contains("[engine budget]")));
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn todo_state_is_fresh_for_each_provider_request_without_persisting_overlay() {
         let registry = ToolRegistry::new();
         crate::tools::register_builtin_tools(&registry);
@@ -4490,7 +5606,10 @@ mod tests {
             requests[0]
         );
         assert!(
-            requests[0].last().is_some_and(|message| message.content.contains("<engine_todo_state>\nCurrent engine-owned todo state. Treat this as authoritative and use the todo tool to update it.\n{\"items\":[]}")),
+            requests[0].last().is_some_and(|message| {
+                message.content.starts_with("<engine_todo_state>")
+                    && message.content.contains("{\"items\":[]}")
+            }),
             "initial todo state missing from first request: {:?}",
             requests[0]
         );
@@ -4766,6 +5885,13 @@ mod tests {
             "wrong approach".into(),
         ))));
         let seen = event_sink(&mut agent);
+        let results = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&results);
+        agent.subscribe(move |event| {
+            if let Event::ToolExecutionEnd(result) = event {
+                sink.lock().push(result.clone());
+            }
+        });
         agent.prompt("go").await.unwrap();
 
         assert_eq!(
@@ -4774,6 +5900,16 @@ mod tests {
             "a rejected plan still ran its tools"
         );
         assert!(seen.lock().iter().any(|l| l == "plan_proposed:1"));
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+        assert!(history[2].content.starts_with("Error:"));
+        assert_eq!(history[3].role, Role::User);
+        let results = results.lock();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        assert_eq!(results[0].id, "call_1");
+        assert_eq!(results[0].content, history[2].content);
         assert!(
             message_texts(&agent)
                 .iter()
@@ -4822,6 +5958,9 @@ mod tests {
             provider_calls.load(Ordering::SeqCst) > 1,
             "revision did not loop back to the model"
         );
+        let history = agent.session.read().provider_messages();
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert!(
             message_texts(&agent)
                 .iter()
@@ -5489,6 +6628,44 @@ mod tests {
 
     #[cfg(feature = "providers")]
     #[tokio::test]
+    async fn plan_approval_preserves_prior_read_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "[planning] file contents").unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_policy(Policy::full_access());
+        agent.set_read_tracking_enabled(true);
+        agent.set_plan_approver(Arc::new(crate::permissions::AlwaysApprovePlan));
+        agent.async_tools.enabled = false;
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for (name, arguments) in [("read", r#"{"path":"a"}"#), ("ls", r#"{"path":"."}"#)] {
+            agent.set_provider(Arc::new(AsyncTurnProvider {
+                call: ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+                rounds: Arc::new(AtomicUsize::new(0)),
+                seen: seen.clone(),
+            }));
+            agent.prompt(name).await.unwrap();
+            assert!(
+                seen.lock()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .any(|body| body.contains("[planning] file contents")),
+                "read missing after {name}"
+            );
+        }
+        assert_eq!(agent.request_messages(), *agent.messages.read());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
     async fn approved_plan_wipes_planning_from_session() {
         let (mut agent, _, _) = looping_agent(1);
         agent.set_provider(Arc::new(PlanningRepeatingProvider {
@@ -5497,6 +6674,13 @@ mod tests {
         }));
         agent.set_plan_approver(Arc::new(crate::permissions::AlwaysApprovePlan));
         agent.prompt("go").await.unwrap();
+        let history = agent.request_messages();
+        assert!(history.windows(2).any(|pair| {
+            pair[0].role == Role::Assistant
+                && pair[0].content.is_empty()
+                && pair[0].tool_calls.iter().any(|call| call.id == "call_1")
+                && pair[1].tool_call_id.as_deref() == Some("call_1")
+        }));
         assert!(
             agent
                 .request_messages()
@@ -5577,6 +6761,35 @@ mod tests {
         assert_eq!(patched, "alpha\ndelta\ngamma\n");
     }
 
+    #[cfg(all(feature = "providers", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn file_checkpoint_spans_prompt_not_provider_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let file = dir.path().join("f.txt");
+        let dirty = "alpha\nbeta\ngamma\n";
+        std::fs::write(&file, dirty).unwrap();
+        let registry = ToolRegistry::new();
+        crate::tools::register_apply_patch_tool(&registry);
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.enable_file_checkpoints().unwrap();
+        agent.set_tools(registry);
+        agent.set_policy(Policy::full_access());
+        agent.set_provider(Arc::new(ApplyPatchProvider {
+            calls: Default::default(),
+        }));
+        agent.prompt("go").await.unwrap();
+        assert_eq!(agent.file_checkpoint_counts(), (1, 0));
+        agent.undo(1).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), dirty);
+    }
+
     #[cfg(feature = "providers")]
     struct TextThenDoneProvider {
         calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -5618,6 +6831,66 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
+    #[tokio::test]
+    async fn external_edit_marks_verification_stale_in_the_warning_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a");
+        std::fs::write(&file, "old").unwrap();
+        let cargo = root.path().join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut agent = Agent::new();
+        let tools = ToolRegistry::new();
+        crate::tools::register_builtin_tools(&tools);
+        agent.set_tools(tools);
+        agent.set_policy(Policy::full_access());
+        agent.set_workspace_root(root.path());
+        agent.set_read_tracking_enabled(true);
+        agent.set_feedback_enabled(true);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        agent.set_provider(Arc::new(TextThenDoneProvider {
+            calls: Default::default(),
+            seen: seen.clone(),
+        }));
+        let ctx = Arc::new(agent.tool_context());
+        for (name, args) in [
+            ("read", r#"{"path":"a"}"#),
+            ("bash", r#"{"command":"PATH=. cargo check"}"#),
+        ] {
+            let call = ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments: args.into(),
+            };
+            let mut background = BackgroundQueue::new();
+            let results = agent.execute_tools(&[call], &ctx, &mut background).await;
+            assert!(!results[0].is_error);
+            agent.deliver_tool_results(&results, &mut background);
+        }
+        agent.set_progressive_mcp(true);
+        let search = ToolCall {
+            id: "search".into(),
+            name: progressive_mcp::NAME.into(),
+            arguments: "{}".into(),
+        };
+        assert!(!agent.execute_tools_sync(&[search], &ctx, None).await[0].is_error);
+        assert!(agent
+            .request_messages_with_todo_state()
+            .iter()
+            .any(|m| m.content.contains(r#""freshness":"fresh""#)));
+        std::fs::write(file, "new").unwrap();
+        agent.prompt("continue").await.unwrap();
+        let requests = seen.lock();
+        assert!(requests[0]
+            .iter()
+            .any(|m| m.contains("previously read files changed")));
+        assert!(requests[0]
+            .iter()
+            .any(|m| m.contains(r#""freshness":"stale""#)));
+    }
+
     #[cfg(feature = "providers")]
     #[tokio::test]
     async fn quality_gate_failure_reaches_the_session() {
@@ -5645,24 +6918,4 @@ mod tests {
             "next provider request missed the gate failure: {calls:?}"
         );
     }
-}
-
-impl Default for Agent {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum AgentError {
-    #[error("provider error: {0}")]
-    Provider(String),
-    #[error("tool error: {0}")]
-    Tool(String),
-    #[error("no provider configured")]
-    NoProvider,
-    #[error("agent cancelled")]
-    Cancelled,
-    #[error("budget exceeded: {0}")]
-    BudgetExceeded(String),
 }
