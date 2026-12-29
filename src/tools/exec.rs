@@ -110,7 +110,7 @@ impl ExecRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-    #[cfg(feature = "script")]
+
     pub(crate) fn with_settlement_control(settlement: Arc<ProcessSettlementControl>) -> Self {
         Self {
             settlement,

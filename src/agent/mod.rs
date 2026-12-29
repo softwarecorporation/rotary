@@ -1205,6 +1205,7 @@ impl Agent {
     pub fn set_workspace_root(&mut self, path: impl Into<std::path::PathBuf>) {
         let new_root = path.into();
         if new_root != self.workspace_root {
+            self.last_gate_workspace_hash = None;
             if let Some(feedback) = &mut self.feedback {
                 feedback.workspace =
                     feedback::Workspace::for_root(&new_root, Some(&feedback.workspace));
@@ -2049,6 +2050,7 @@ impl Agent {
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
+        let mut gate_failed = false;
         let mut empty_turns = 0usize;
         // Current providers expose a terminal `Done` marker but not a portable
         // finish reason yet. Keep this optional metadata honest until they do.
@@ -2369,18 +2371,13 @@ impl Agent {
                 }
                 if let Some(config) = self.quality_gate.clone() {
                     let result = self.run_quality_gate(config, &ctx).await?;
-                    let failed = !result.success;
+                    gate_failed = !result.success;
                     let output = result.output.clone();
                     self.emit(Event::GateResult(result));
-                    if failed {
+                    if gate_failed {
                         self.record_message(Message::user(format!(
                             "Quality gate failed. Fix the failure, then continue. Bounded gate output:\n{output}"
                         )));
-                        if iteration + 1 == self.max_tool_iterations {
-                            return Err(AgentError::Tool(
-                                "quality gate failed at the iteration limit".into(),
-                            ));
-                        }
                         continue;
                     }
                 }
@@ -2662,6 +2659,11 @@ impl Agent {
         }
         if ctx.cancellation.is_canceled() {
             return Err(AgentError::Cancelled);
+        }
+        if gate_failed {
+            return Err(AgentError::Tool(
+                "quality gate still failing at turn end".into(),
+            ));
         }
         self.after_prompt_hooks().await;
         Ok(())
@@ -3578,8 +3580,15 @@ impl Agent {
         if ctx.cancellation.is_canceled() {
             return Err(AgentError::Cancelled);
         }
-        let hash = workspace_hash(&self.workspace_root);
-        if self.last_gate_workspace_hash.as_ref() == Some(&hash) {
+        let root = self.workspace_root.clone();
+        let command = config.command.clone();
+        let hash = tokio::task::spawn_blocking(move || workspace_hash(&root, &command))
+            .await
+            .map_err(|error| AgentError::Tool(error.to_string()))?;
+        if ctx.cancellation.is_canceled() {
+            return Err(AgentError::Cancelled);
+        }
+        if hash.is_some() && hash == self.last_gate_workspace_hash {
             return Ok(GateResult {
                 command: config.command,
                 success: true,
@@ -3588,36 +3597,63 @@ impl Agent {
                 skipped_unchanged: true,
             });
         }
+        self.last_gate_workspace_hash = None;
         let root = self.workspace_root.clone();
         let command = config.command.clone();
-        let exec = Arc::clone(&self.exec);
+        // The gate must not hold the public exec registry's cleanup lock while it runs.
+        let exec = Arc::new(crate::tools::exec::ExecRegistry::with_settlement_control(
+            Arc::clone(&ctx.process_settlement),
+        ));
+        let gate = Arc::clone(&exec);
         let cancellation = ctx.cancellation.clone();
         // Keep the wait owned until the shell, its descendants and both pipe readers settle.
         let output = tokio::task::spawn_blocking(move || {
             if cancellation.is_canceled() {
-                return Err("quality gate cancelled".into());
+                return Ok((None, "quality gate cancelled".into()));
             }
-            let child = exec.spawn_in("sh", &["-lc".into(), command], Some(&root), None)?;
-            exec.wait_until(&child.process_id, || {
+            let child = match gate.spawn_in("sh", &["-lc".into(), command], Some(&root), None) {
+                Ok(child) => child,
+                Err(error) => return Ok((None, error)),
+            };
+            gate.wait_until(&child.process_id, || {
                 cancellation
                     .is_canceled()
                     .then(|| "quality gate cancelled".into())
             })
+            .map(|result| (result.exit_code, result.stdout + &result.stderr))
+            .map_err(|error| (child.process_id, error))
         })
         .await
         .map_err(|error| AgentError::Tool(error.to_string()))?;
+        let result = match output {
+            Ok(output) => Ok(output),
+            Err((id, error)) => {
+                // wait_until retained this child. Retry only its cleanup, never its command.
+                loop {
+                    let retry = ctx.process_settlement.retry_notice();
+                    let registry = Arc::clone(&exec);
+                    let child = id.clone();
+                    match tokio::task::spawn_blocking(move || registry.kill(&child)).await {
+                        Ok(Ok(_)) => break,
+                        Ok(Err(_)) => retry.await,
+                        Err(join) => {
+                            ctx.process_settlement
+                                .record_unknown(format!("gate cleanup ownership lost: {join}"));
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+                Err(AgentError::Tool(error))
+            }
+        };
         if ctx.cancellation.is_canceled() {
             return Err(AgentError::Cancelled);
         }
-        let (exit_code, output) = match output {
-            Ok(result) => (result.exit_code, result.stdout + &result.stderr),
-            Err(error) if self.process_settlement_error().is_some() => {
-                return Err(AgentError::Tool(error))
-            }
-            Err(error) => (None, error),
-        };
+        let (exit_code, output) = result?;
         let success = exit_code == Some(0);
-        self.last_gate_workspace_hash = success.then_some(hash);
+        if success {
+            self.last_gate_workspace_hash = hash;
+        }
         Ok(GateResult {
             command: config.command,
             success,
@@ -3819,32 +3855,35 @@ fn tail_bytes(bytes: &[u8], cap: usize) -> String {
     text
 }
 
-fn workspace_hash(root: &std::path::Path) -> String {
+fn workspace_hash(root: &std::path::Path, command: &str) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .ok()?;
+        output.status.success().then_some(output.stdout)
+    };
     let mut hasher = Sha256::new();
-    let output = std::process::Command::new("git")
-        .args(["diff", "--binary", "HEAD"])
-        .current_dir(root)
-        .output();
-    match output {
-        Ok(output) => {
-            hasher.update(&output.stdout);
-            hasher.update(&output.stderr);
-            if let Ok(untracked) = std::process::Command::new("git")
-                .args(["ls-files", "--others", "--exclude-standard"])
-                .current_dir(root)
-                .output()
-            {
-                for path in String::from_utf8_lossy(&untracked.stdout).lines() {
-                    hasher.update(path.as_bytes());
-                    if let Ok(bytes) = std::fs::read(root.join(path)) {
-                        hasher.update(&bytes);
-                    }
-                }
-            }
+    let mut field = |bytes: &[u8]| {
+        hasher.update(bytes.len().to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(root.as_os_str().as_encoded_bytes());
+    field(command.as_bytes());
+    field(&git(&["rev-parse", "--verify", "HEAD"])?);
+    field(&git(&["diff", "--no-ext-diff", "--binary", "HEAD", "--"])?);
+    let untracked = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    for path in untracked.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        let file = root.join(std::str::from_utf8(path).ok()?);
+        if !file.symlink_metadata().ok()?.is_file() {
+            return None;
         }
-        Err(error) => hasher.update(error.to_string().as_bytes()),
+        field(path);
+        field(&std::fs::read(file).ok()?);
     }
-    format!("{:x}", hasher.finalize())
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 impl Default for Agent {
@@ -3955,6 +3994,104 @@ mod tests {
                 usage(input_tokens),
                 Err(ProviderError::Http("reset".into())),
             ]
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn final_tool_round_does_not_erase_a_failed_quality_gate() {
+            let (mut agent, trace) = agent(
+                "test",
+                vec![
+                    vec![
+                        Ok(StreamEvent::Delta("ready".into())),
+                        Ok(StreamEvent::Done),
+                    ],
+                    vec![
+                        Ok(StreamEvent::ToolCall(ToolCall {
+                            id: "last".into(),
+                            name: "read".into(),
+                            arguments: r#"{"path":"missing"}"#.into(),
+                        })),
+                        Ok(StreamEvent::Done),
+                    ],
+                ],
+            );
+            agent.max_tool_iterations = 2;
+            agent.set_quality_gate(QualityGateConfig::new("false"));
+            assert!(
+                matches!(agent.prompt("go").await, Err(AgentError::Tool(error)) if error.contains("quality gate"))
+            );
+            assert_eq!(agent.request_messages().last().unwrap().role, Role::Tool);
+            assert!(!trace.lock().contains(&"agent_end"));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn quality_gate_cache_requires_the_same_command_and_complete_workspace() {
+            let first = tempfile::tempdir().unwrap();
+            let second = tempfile::tempdir().unwrap();
+            let git = |root: &std::path::Path, args: &[&str]| {
+                assert!(std::process::Command::new("git")
+                    .current_dir(root)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.org",
+                        "-c",
+                        "commit.gpgsign=false"
+                    ])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success());
+            };
+            let (mut agent, _) = agent(
+                "test",
+                (0..10)
+                    .map(|_| {
+                        vec![
+                            Ok(StreamEvent::Delta("ready".into())),
+                            Ok(StreamEvent::Done),
+                        ]
+                    })
+                    .collect(),
+            );
+            let skipped = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&skipped);
+            agent.subscribe(move |event| {
+                if let Event::GateResult(gate) = event {
+                    sink.lock().push(gate.skipped_unchanged);
+                }
+            });
+            agent.set_quality_gate(QualityGateConfig::new("true"));
+            agent.set_workspace_root(first.path());
+            agent.prompt("not git").await.unwrap();
+            agent.prompt("still not git").await.unwrap();
+            git(first.path(), &["init", "-q"]);
+            git(first.path(), &["commit", "-qm", "base", "--allow-empty"]);
+            agent.prompt("first commit").await.unwrap();
+            agent.prompt("same").await.unwrap();
+            git(
+                first.path(),
+                &["clone", "-q", ".", second.path().to_str().unwrap()],
+            );
+            agent.set_workspace_root(second.path());
+            agent.prompt("same HEAD, other workspace").await.unwrap();
+            git(second.path(), &["commit", "-qm", "next", "--allow-empty"]);
+            agent.prompt("different HEAD").await.unwrap();
+            agent.quality_gate.as_mut().unwrap().command = "exit 0".into();
+            agent.prompt("other command").await.unwrap();
+            let untracked = second.path().join("two\nlines");
+            std::fs::write(&untracked, "one").unwrap();
+            agent.prompt("new file").await.unwrap();
+            agent.prompt("same file").await.unwrap();
+            std::fs::write(&untracked, "two").unwrap();
+            agent.prompt("changed file").await.unwrap();
+            assert_eq!(
+                *skipped.lock(),
+                [false, false, false, true, false, false, false, false, true, false]
+            );
         }
 
         #[tokio::test]
@@ -7363,6 +7500,87 @@ mod tests {
         assert!(requests[0]
             .iter()
             .any(|m| m.contains(r#""freshness":"stale""#)));
+    }
+
+    #[cfg(all(unix, feature = "providers"))]
+    #[tokio::test]
+    async fn quality_gate_does_not_block_unrelated_exec_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_provider(Arc::new(TextThenDoneProvider {
+            calls: Default::default(),
+            seen: Default::default(),
+        }));
+        agent.set_quality_gate(QualityGateConfig::new("touch ready; sleep 15"));
+        let cancel = agent.cancellation_handle();
+        let exec = Arc::clone(&agent.exec);
+        let other = exec.spawn("sleep", &["15".into()]).unwrap();
+        let (turn, killed) = tokio::join!(agent.prompt("go"), async {
+            let killed = tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.path().join("ready").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                tokio::task::spawn_blocking(move || exec.kill(&other.process_id))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            cancel.cancel();
+            killed
+        });
+        killed
+            .expect("the gate held the public registry lock")
+            .unwrap();
+        assert!(matches!(turn, Err(AgentError::Cancelled)));
+    }
+
+    #[cfg(all(unix, feature = "providers"))]
+    #[tokio::test]
+    async fn quality_gate_retries_only_owned_cleanup_before_returning_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new();
+        agent.set_workspace_root(dir.path());
+        agent.set_provider(Arc::new(TextThenDoneProvider {
+            calls: Default::default(),
+            seen: Default::default(),
+        }));
+        agent.set_quality_gate(QualityGateConfig::new(
+            "echo run >> runs; sleep 15 >/dev/null 2>&1 & exit 0",
+        ));
+        let control = agent.exec.settlement_control();
+        control.set_inspector(|_| Err("inspection pending".into()));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let turn = agent.prompt("go");
+            tokio::pin!(turn);
+            tokio::select! {
+                result = &mut turn => panic!("gate abandoned cleanup: {result:?}"),
+                _ = async {
+                    while control.error().is_none() || control.signal_count() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            control.set_inspector(|_| Ok(true));
+            control.retry();
+            turn.await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(AgentError::Tool(error)) if error.contains("inspection pending"))
+        );
+        assert!(agent.process_settlement_error().is_none());
+        assert_eq!(control.signal_count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("runs")).unwrap(),
+            "run\n"
+        );
+        let next = agent.exec.spawn("true", &[]).unwrap();
+        assert_eq!(
+            agent.exec.wait(&next.process_id).unwrap().exit_code,
+            Some(0)
+        );
     }
 
     #[cfg(all(unix, feature = "providers"))]
