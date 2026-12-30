@@ -421,7 +421,7 @@ fn find_env_secrets(text: &str, out: &mut Vec<SecretMatch>) {
         // English/protobuf words (`key`, `token`, `monkey`). Those were
         // rewriting TB proto fields (`key`/`value`) into [REDACTED:env-secret]
         // and poisoning the kv-store-grpc task.
-        if looks_like_env_secret_name(name) {
+        if looks_like_env_secret_name(text, start, name) {
             out.push(SecretMatch {
                 pattern: SecretPattern::EnvSecret,
                 start,
@@ -433,8 +433,18 @@ fn find_env_secrets(text: &str, out: &mut Vec<SecretMatch>) {
     }
 }
 
-fn looks_like_env_secret_name(name: &str) -> bool {
+fn looks_like_env_secret_name(text: &str, start: usize, name: &str) -> bool {
     if name.len() < 6 || !name.contains('_') {
+        return false;
+    }
+    // Keep snake_case method calls and declarations usable for exact edits.
+    // This only classifies the identifier; arguments still go through every detector.
+    if text[start + name.len()..].starts_with('(')
+        && !name.bytes().any(|b| b.is_ascii_uppercase())
+        && [".", "::", "def ", "fn ", "func ", "function "]
+            .iter()
+            .any(|prefix| text[..start].ends_with(prefix))
+    {
         return false;
     }
     is_sensitive_env_var(name)
@@ -701,6 +711,30 @@ mod tests {
         let body = "set API_KEY to value";
         let m = r.find_secrets(body);
         assert!(m.iter().any(|m| m.pattern == SecretPattern::EnvSecret));
+    }
+
+    #[test]
+    fn callable_names_survive_but_env_references_and_credentials_do_not() {
+        let r = Redactor::new();
+        let code = "def visible_keys(self):\n    return self.owned_keys()\nfn count_tokens() {}";
+        assert_eq!(r.redact(code), code);
+        for text in [
+            "API_KEY",
+            "api_key=value",
+            "env.api_key",
+            "getenv('api_key')",
+            "obj.API_KEY()",
+        ] {
+            assert!(
+                r.find_secrets(text)
+                    .iter()
+                    .any(|m| m.pattern == SecretPattern::EnvSecret),
+                "{text}"
+            );
+        }
+        let call = "client.set_token(\"Bearer abcdefgh12345678\")";
+        assert!(r.redact(call).starts_with("client.set_token("));
+        assert!(!r.redact(call).contains("abcdefgh12345678"));
     }
 
     #[test]
