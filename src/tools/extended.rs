@@ -241,6 +241,29 @@ fn workspace_key(ctx: &ToolContext) -> String {
     ctx.workspace_root.to_string_lossy().into_owned()
 }
 
+#[cfg(feature = "providers")]
+async fn fetch_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, reqwest::Error> {
+    let total = resp.content_length();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        // Without a length, an exact fit needs one more byte or EOF to distinguish truncation.
+        if chunk.len() > remaining
+            || (bytes.len() == max_bytes && total.is_some_and(|n| n > max_bytes as u64))
+        {
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            let suffix = total.map(|n| format!("; total {n}")).unwrap_or_default();
+            text.push_str(&format!("\n\n[truncated to {max_bytes} bytes{suffix}]"));
+            return Ok(text);
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(crate) fn exec_web_fetch(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
     Box::pin(async move {
         let url = match parse_str_field(&args, "url") {
@@ -267,17 +290,8 @@ pub(crate) fn exec_web_fetch(ctx: Arc<ToolContext>, args: String) -> ToolFuture 
             match client.get(&url).send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    match resp.bytes().await {
-                        Ok(bytes) => {
-                            let truncated = bytes.len() > max_bytes;
-                            let slice = &bytes[..bytes.len().min(max_bytes)];
-                            let mut text = String::from_utf8_lossy(slice).into_owned();
-                            if truncated {
-                                text.push_str(&format!(
-                                    "\n\n[truncated to {max_bytes} bytes; total {}]",
-                                    bytes.len()
-                                ));
-                            }
+                    match fetch_text(resp, max_bytes).await {
+                        Ok(mut text) => {
                             if !status.is_success() {
                                 text = format!("HTTP {status}\n{text}");
                             }
@@ -583,6 +597,44 @@ pub(crate) fn exec_lsp_references(ctx: Arc<ToolContext>, args: String) -> ToolFu
 #[cfg(test)]
 mod fetch_url_tests {
     use super::*;
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn fetch_returns_the_prefix_without_waiting_for_the_tail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for (headers, body, expected) in [
+            ("Content-Length: 4\r\n", "abcd", "abcd"),
+            (
+                "Content-Length: 9000\r\n",
+                "abcd",
+                "abcd\n\n[truncated to 4 bytes; total 9000]",
+            ),
+            ("", "abcde", "abcd\n\n[truncated to 4 bytes]"),
+        ] {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read_exact(&mut [0; 3]).await.unwrap();
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{headers}\r\n{body}")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                stream
+            };
+            let (_open, response) = tokio::join!(serve, client.get(&url).send());
+            let text = fetch_text(response.unwrap(), 4).await.unwrap();
+            assert_eq!(text, expected);
+        }
+    }
 
     #[test]
     fn rejects_non_http_schemes() {
