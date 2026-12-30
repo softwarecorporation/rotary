@@ -825,10 +825,6 @@ pub fn has_unsupported_shell_syntax(command: &str) -> bool {
     while i < len {
         let c = bytes[i];
         if in_single {
-            if c == 0x5c {
-                i += 2;
-                continue;
-            }
             if c == 0x27 {
                 in_single = false;
             }
@@ -843,7 +839,7 @@ pub fn has_unsupported_shell_syntax(command: &str) -> bool {
             if c == 0x22 {
                 in_double = false;
             }
-            if c == 0x24 && i + 1 < len && bytes[i + 1] == 0x28 {
+            if c == b'`' || (c == b'$' && bytes.get(i + 1) == Some(&b'(')) {
                 return true;
             }
             i += 1;
@@ -1063,29 +1059,35 @@ fn split_pipeline(segment: &str) -> Vec<String> {
 }
 
 /// Quote-aware argv split (whitespace outside quotes).
-#[allow(clippy::while_let_on_iterator)]
 pub fn shell_argv(command: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut cur = None;
     let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
-    let mut escaped = false;
-    #[allow(clippy::while_let_on_iterator)]
     while let Some(c) = chars.next() {
-        if escaped {
-            cur.push(c);
-            escaped = false;
+        if quote.is_none() && c.is_whitespace() {
+            if let Some(word) = cur.take() {
+                out.push(word);
+            }
             continue;
         }
-        if quote.is_none() && c == '\\' {
-            escaped = true;
+        if c == '\\'
+            && (quote.is_none()
+                || (quote == Some('"')
+                    && matches!(chars.peek(), Some('"' | '\\' | '`' | '$' | '\n'))))
+        {
+            if let Some(next) = chars.next().filter(|&ch| ch != '\n') {
+                cur.get_or_insert_with(String::new).push(next);
+            }
             continue;
         }
+        // Empty quoted words still occupy an argument position.
+        let word = cur.get_or_insert_with(String::new);
         if let Some(q) = quote {
             if c == q {
                 quote = None;
             } else {
-                cur.push(c);
+                word.push(c);
             }
             continue;
         }
@@ -1093,16 +1095,10 @@ pub fn shell_argv(command: &str) -> Vec<String> {
             quote = Some(c);
             continue;
         }
-        if c.is_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        cur.push(c);
+        word.push(c);
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if let Some(word) = cur {
+        out.push(word);
     }
     out
 }
@@ -1543,6 +1539,10 @@ mod tests {
         assert_eq!(simples[0].argv, vec!["echo", "a b"]);
         assert_eq!(simples[1].binary(), Some("git"));
         assert_eq!(shell_argv("ls -la /tmp"), vec!["ls", "-la", "/tmp"]);
+        assert_eq!(
+            shell_argv(r#"echo '' "" a''b "c\q" "a\"b""#),
+            ["echo", "", "", "ab", r"c\q", "a\"b"]
+        );
         let _ = n;
     }
 

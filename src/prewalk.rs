@@ -156,20 +156,22 @@ fn shell_mutates(args: &str) -> bool {
 
 fn segment_mutates(cmd: &str) -> bool {
     if cmd.split_whitespace().next() == Some("find") {
-        return crate::permissions::shell_argv(cmd).iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "-delete"
-                    | "-exec"
-                    | "-execdir"
-                    | "-ok"
-                    | "-okdir"
-                    | "-fprint"
-                    | "-fprint0"
-                    | "-fprintf"
-                    | "-fls"
-            )
-        });
+        let argv = crate::permissions::shell_argv(cmd);
+        let mut args = argv.iter().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                // A pattern or format can itself be named after an action.
+                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                | "-lname" | "-ilname" | "-regex" | "-iregex" | "-printf" | "-newer"
+                | "-anewer" | "-cnewer" | "-samefile" | "-files0-from" => {
+                    args.next();
+                }
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0"
+                | "-fprintf" | "-fls" => return true,
+                _ => {}
+            }
+        }
+        return false;
     }
     read_only_shell(cmd).map(|ro| !ro).unwrap_or(true)
 }
@@ -326,6 +328,12 @@ mod tests {
             "find . -fprint0 marker",
             "find . '-fprintf' marker %p",
             "find . -fls marker",
+            "find . '-delete'",
+            "find . -name '' -delete",
+            "find . -path '-delete' '-delete'",
+            r#"find . -name "a\"b" -delete"#,
+            r"false || echo 'a\' > marker",
+            r#"false || echo "`printf value`""#,
             "pwd; # inspect\ntouch marker",
             "echo '#' ; touch marker",
             "echo item#part ; touch marker",
@@ -345,6 +353,10 @@ mod tests {
             "true && ls",
             "false || pwd",
             "false || find . -maxdepth 0 -print",
+            "find . -name '-delete' -path '-exec' -regex '-fprint'",
+            r#"find . -name "a\" -delete b""#,
+            r#"false || echo "\`printf value\`""#,
+            "false || echo '`printf value`'",
             "pwd ; # inspect",
             "pwd;# inspect | echo > marker",
             "echo ok # note; touch marker",
