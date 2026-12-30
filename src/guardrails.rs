@@ -178,6 +178,29 @@ fn hash_args(args: &str) -> String {
     format!("{:x}", hasher.finish())
 }
 
+/// Track A-B-A-B without retaining tool output. A changed result is progress.
+#[derive(Default)]
+pub(crate) struct AlternatingCalls {
+    previous: [Option<u64>; 2],
+    matches: usize,
+}
+
+impl AlternatingCalls {
+    pub(crate) fn observe(&mut self, name: &str, args: &str, result: &ToolResult) -> usize {
+        let mut hash = DefaultHasher::new();
+        (name, args, result.is_error, &result.content).hash(&mut hash);
+        let current = Some(hash.finish());
+        let [older, last] = self.previous;
+        self.previous = [last, current];
+        if current != older || current == last {
+            self.matches = 0;
+            return 0;
+        }
+        self.matches += 1;
+        self.matches
+    }
+}
+
 /// Self-healing retry mechanism — re-prompts the LLM with error context after
 /// tool failures. Inspired by Unthinkclaw's loop_runner self-healing (3 attempts).
 #[derive(Debug, Clone)]
@@ -454,6 +477,17 @@ pub fn plan_tool_effect_batches(effects: &[ToolEffect]) -> Vec<Vec<usize>> {
 mod tests {
     use super::*;
     use crate::agent::ToolEffect;
+
+    #[test]
+    fn alternating_probes_do_not_accumulate_repeats_across_progress() {
+        let mut calls = AlternatingCalls::default();
+        for revision in 0..8 {
+            let status = ToolResult::ok("status", "ready");
+            let output = ToolResult::ok("read", revision.to_string());
+            assert!(calls.observe("bash", "status", &status) < 2);
+            assert_eq!(calls.observe("read", "log", &output), 0);
+        }
+    }
 
     #[test]
     fn test_check_empty_turn() {
