@@ -139,75 +139,98 @@ pub fn is_mutating_call(name: &str, args: Option<&str>) -> bool {
 fn shell_mutates(args: &str) -> bool {
     let owned = extract_command(args);
     let cmd = owned.as_deref().unwrap_or(args);
-    let cmd = cmd.trim();
+    let Some(cmd) = simple_shell_list(cmd.trim()) else {
+        return true;
+    };
     if cmd.is_empty() {
         return false;
     }
     // Mutation markers (redirects, find -delete, pipes) beat the RO whitelist.
-    if crate::permissions::has_unsupported_shell_syntax(cmd) || has_pipe_or_subshell(cmd) {
+    if crate::permissions::has_unsupported_shell_syntax(cmd) {
         return true;
     }
-    if has_mutating_flags(cmd) {
-        return true;
+    crate::permissions::shell_segments(cmd)
+        .iter()
+        .any(|seg| segment_mutates(seg))
+}
+
+fn segment_mutates(cmd: &str) -> bool {
+    let argv = crate::permissions::shell_argv(cmd);
+    let mut args = argv.iter().map(String::as_str);
+    let command = args.next().unwrap_or_default();
+    if command == "find" {
+        while let Some(arg) = args.next() {
+            match arg {
+                // A pattern or format can itself be named after an action.
+                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                | "-lname" | "-ilname" | "-regex" | "-iregex" | "-printf" | "-newer"
+                | "-anewer" | "-cnewer" | "-samefile" | "-files0-from" => {
+                    args.next();
+                }
+                predicate
+                    if predicate.strip_prefix("-newer").is_some_and(|xy| {
+                        matches!(
+                            xy.as_bytes(),
+                            [b'a' | b'B' | b'c' | b'm', b'a' | b'B' | b'c' | b'm' | b't']
+                        )
+                    }) =>
+                {
+                    args.next();
+                }
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0"
+                | "-fprintf" | "-fls" => return true,
+                _ => {}
+            }
+        }
+        return false;
     }
-    read_only_shell(cmd).map(|ro| !ro).unwrap_or(true)
+    if command == "git" {
+        return match args.next() {
+            Some("diff" | "log" | "show") => args
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--output" || arg.starts_with("--output=")),
+            Some("status" | "blame" | "rev-parse") => false,
+            _ => true,
+        };
+    }
+    const RO: &[&str] = &[
+        "ls", "cat", "head", "tail", "pwd", "echo", "true", "false", "rg", "grep", "wc", "date",
+        "whoami", "which", "type",
+    ];
+    !RO.contains(&command)
 }
 
-fn has_mutating_flags(cmd: &str) -> bool {
-    cmd.split_whitespace()
-        .any(|tok| matches!(tok, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"))
-}
-
-fn has_pipe_or_subshell(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_single {
-            if c == b'\\' {
-                i += 2;
-                continue;
-            }
-            if c == b'\'' {
-                in_single = false;
-            }
-            i += 1;
+// Ignore a trailing comment only at an unquoted word boundary. A newline
+// after it can start another command, so keep multi-line input conservative.
+fn simple_shell_list(command: &str) -> Option<&str> {
+    let mut chars = command.char_indices().peekable();
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            chars.next()?;
+            word_start = false;
             continue;
         }
-        if in_double {
-            if c == b'\\' {
-                i += 2;
-                continue;
+        if let Some(delimiter) = quote {
+            if c == delimiter {
+                quote = None;
             }
-            if c == b'"' {
-                in_double = false;
-            }
-            i += 1;
             continue;
         }
         match c {
-            b'\\' => {
-                i += 2;
-                continue;
+            '\'' | '"' => quote = Some(c),
+            '#' if word_start => {
+                return (!command[i..].contains('\n')).then(|| command[..i].trim_end());
             }
-            b'\'' => {
-                in_single = true;
-                i += 1;
-                continue;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-                continue;
-            }
-            b'|' | b'(' | b')' => return true,
+            // `||` separates commands; only a single `|` starts a pipeline.
+            '|' if chars.next_if(|&(_, next)| next == '|').is_some() => {}
+            '|' | '(' | ')' => return None,
             _ => {}
         }
-        i += 1;
+        word_start = matches!(c, ' ' | '\t' | ';' | '&' | '|');
     }
-    false
+    quote.is_none().then_some(command)
 }
 
 fn extract_command(args: &str) -> Option<String> {
@@ -216,25 +239,6 @@ fn extract_command(args: &str) -> Option<String> {
         .or_else(|| v.get("cmd"))
         .and_then(|x| x.as_str())
         .map(str::to_string)
-}
-
-fn read_only_shell(cmd: &str) -> Option<bool> {
-    let first = cmd.split_whitespace().next().unwrap_or("");
-    const RO: &[&str] = &[
-        "ls", "cat", "head", "tail", "pwd", "echo", "true", "false", "rg", "grep", "find", "wc",
-        "date", "whoami", "which", "type",
-    ];
-    if RO.contains(&first) {
-        return Some(true);
-    }
-    if first == "git" {
-        let sub = cmd.split_whitespace().nth(1).unwrap_or("");
-        return Some(matches!(
-            sub,
-            "status" | "log" | "diff" | "show" | "blame" | "rev-parse"
-        ));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -317,6 +321,89 @@ mod tests {
         let mut p = Prewalk::new("big", Some("smol".into()));
         assert!(p.record_tool("bash", Some(r#"{"command":"find . -delete"}"#)));
         assert!(p.is_switched());
+    }
+
+    #[test]
+    fn compound_shell_writes_mutate() {
+        for command in [
+            "true && rm file",
+            "ls ; mv a b",
+            "echo hi || rm file",
+            "false || git diff --no-index --output=marker /dev/null /dev/null",
+            "'git' 'diff' --output marker",
+            "git log '--output=history'",
+            "git show --output patch",
+            "false || find . -maxdepth 0 -fprint marker",
+            "find . -fprint0 marker",
+            "find . '-fprintf' marker %p",
+            "find . -fls marker",
+            "find . '-delete'",
+            "find . -name '' -delete",
+            "find . -path '-delete' '-delete'",
+            "find . -newer -name -delete",
+            "find . -newermm -name -delete",
+            r#"find . -name "a\"b" -delete"#,
+            r"false || echo 'a\' > marker",
+            r#"false || echo "`printf value`""#,
+            "pwd; # inspect\ntouch marker",
+            "echo '#' ; touch marker",
+            "echo item#part ; touch marker",
+            r"echo \# ; touch marker",
+            r"echo item\ #part ; touch marker",
+            r#"cat "missing\"file" || touch marker"#,
+            r#"cat 'one\' || touch marker"#,
+        ] {
+            let args = serde_json::json!({"command": command}).to_string();
+            assert!(shell_mutates(&args), "{command}");
+        }
+    }
+
+    #[test]
+    fn compound_readonly_shell_does_not_switch() {
+        for command in [
+            "true && ls",
+            r#"true && "ls""#,
+            "'git' 'status'",
+            "'find' . -name '-delete'",
+            "git diff --no-index /dev/null /dev/null",
+            "git diff -- --output=filename",
+            "git diff --output-indicator-new=+",
+            "false || pwd",
+            "false || find . -maxdepth 0 -print",
+            "find . -name '-delete' -path '-exec' -regex '-fprint'",
+            "find . -neweram '-delete' -print",
+            r#"find . -name "a\" -delete b""#,
+            r#"false || echo "\`printf value\`""#,
+            "false || echo '`printf value`'",
+            "pwd ; # inspect",
+            "pwd;# inspect | echo > marker",
+            "echo ok # note; touch marker",
+            "# inspect",
+            "ls; echo ok",
+            "echo 'a; rm file' && pwd",
+            "echo \"a && rm file\"; pwd",
+            r#"echo "a\" || touch marker"; pwd"#,
+            r#"echo 'a\" && touch marker' || pwd"#,
+        ] {
+            let args = serde_json::json!({"command": command}).to_string();
+            let mut p = Prewalk::new("big", Some("smol".into()));
+            assert!(!p.record_tool("bash", Some(&args)), "{command}");
+            assert!(!p.is_switched(), "{command}");
+            assert_eq!(p.current_model(), "big", "{command}");
+        }
+    }
+
+    #[test]
+    fn compound_shell_first_write_switches_one_way() {
+        let mut p = Prewalk::new("big", Some("smol".into()));
+        assert!(!p.record_tool("bash", Some(r#"{"command":"true && ls"}"#)));
+        assert_eq!(p.current_model(), "big");
+        assert!(p.record_tool("bash", Some(r#"{"command":"true && rm file"}"#)));
+        assert!(p.is_switched());
+        assert_eq!(p.current_model(), "smol");
+        assert!(!p.record_tool("bash", Some(r#"{"command":"true && rm file"}"#)));
+        assert!(!p.record_tool("bash", Some(r#"{"command":"true && ls"}"#)));
+        assert_eq!(p.current_model(), "smol");
     }
 
     #[test]

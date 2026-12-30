@@ -200,7 +200,7 @@ pier_verify() {
   prc=$?
   set -e
   echo "$prc" > "$job_parent/${job_name}.pier_rc"
-  return 0
+  return "$prc"
 }
 
 echo "DeepSWE sample: n=$N seed=$SEED model=$MID effort=$EFFORT" >&2

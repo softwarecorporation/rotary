@@ -90,4 +90,35 @@ grep -q '"adapter_exit":0' "$T/deep/cells.jsonl" || fail "DeepSWE fixture run fa
 grep -q '"resolved":null' "$T/deep/cells.jsonl" || fail "stale reward scored a cell whose verifier never ran: $(cat "$T/deep/cells.jsonl")"
 echo "ok DeepSWE reward isolation"
 
+# --- 4. A failed verifier cannot supply a reward, even from its own job. --
+printf '#!/bin/sh\nexit 0\n' > "$T/stubbin/docker"
+cat > "$T/stubbin/pier" <<'SH'
+#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) parent=$2; shift 2 ;;
+    --job-name) job=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$parent/$job/trial/verifier"
+printf '{"reward":1}\n' > "$parent/$job/trial/verifier/reward.json"
+exit "$TEST_PIER_RC"
+SH
+chmod +x "$T/stubbin/pier"
+for rc in 0 42; do
+  out="$T/deep-verifier-$rc"
+  env HOME="$T/home" PATH="$T/stubbin":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+    BENCH_ADAPTERS="$T/adapters" TEST_PIER_RC="$rc" \
+    "$ROOT/deepswe/run.sh" --n 1 --tasks "$T/tasks" --harness codex --out "$out" >/dev/null 2>&1
+  [[ "$(cat "$out/pier/codex/codex__gpt-5.6-sol__t1.pier_rc")" == "$rc" ]] \
+    || fail "verifier exit status not recorded: $rc"
+  expected=null
+  [[ "$rc" != 0 ]] || expected=true
+  grep -q "\"resolved\":$expected" "$out/cells.jsonl" \
+    || fail "verifier exit $rc produced wrong result: $(cat "$out/cells.jsonl")"
+done
+echo "ok DeepSWE verifier exit status"
+
 echo "bench integrity tests passed"
