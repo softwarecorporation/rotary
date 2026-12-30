@@ -166,6 +166,16 @@ fn segment_mutates(cmd: &str) -> bool {
                 | "-anewer" | "-cnewer" | "-samefile" | "-files0-from" => {
                     args.next();
                 }
+                predicate
+                    if predicate.strip_prefix("-newer").is_some_and(|xy| {
+                        matches!(
+                            xy.as_bytes(),
+                            [b'a' | b'B' | b'c' | b'm', b'a' | b'B' | b'c' | b'm' | b't']
+                        )
+                    }) =>
+                {
+                    args.next();
+                }
                 "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0"
                 | "-fprintf" | "-fls" => return true,
                 _ => {}
@@ -331,6 +341,8 @@ mod tests {
             "find . '-delete'",
             "find . -name '' -delete",
             "find . -path '-delete' '-delete'",
+            "find . -newer -name -delete",
+            "find . -newermm -name -delete",
             r#"find . -name "a\"b" -delete"#,
             r"false || echo 'a\' > marker",
             r#"false || echo "`printf value`""#,
@@ -354,6 +366,7 @@ mod tests {
             "false || pwd",
             "false || find . -maxdepth 0 -print",
             "find . -name '-delete' -path '-exec' -regex '-fprint'",
+            "find . -neweram '-delete' -print",
             r#"find . -name "a\" -delete b""#,
             r#"false || echo "\`printf value\`""#,
             "false || echo '`printf value`'",

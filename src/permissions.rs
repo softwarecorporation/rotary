@@ -860,7 +860,9 @@ pub fn has_unsupported_shell_syntax(command: &str) -> bool {
                 i += 1;
                 continue;
             }
-            0x24 if i + 1 < len && bytes[i + 1] == 0x28 => return true,
+            // ANSI-C quotes interpret escapes unlike ordinary single quotes.
+            // Leave them to the approver rather than guessing where they end.
+            b'$' if matches!(bytes.get(i + 1), Some(b'(' | b'\'')) => return true,
             0x60 | 0x3e | 0x3c => return true,
             0x0a | 0x0d => return true,
             _ => {}
@@ -1594,6 +1596,11 @@ mod tests {
             authorize(&p, "bash", r#"{"command":"echo hi > /tmp/x"}"#, None),
             Decision::Allow
         );
+        let read_only = Policy::read_only().with_shell_allow(["echo *"]);
+        assert_eq!(
+            authorize(&read_only, "bash", r#"{"command":"echo $'it\\'s'"}"#, None),
+            Decision::Ask
+        );
     }
 
     #[test]
@@ -1601,6 +1608,8 @@ mod tests {
         // A quoted single-quote or dollar-sign inside quotes is not syntax.
         assert!(!has_unsupported_shell_syntax(r#"echo 'hello world'"#));
         assert!(!has_unsupported_shell_syntax(r#"echo \"$HOME\""#));
+        assert!(!has_unsupported_shell_syntax(r#"echo "$'literal'""#));
+        assert!(!has_unsupported_shell_syntax(r"echo \$'literal'"));
     }
 
     #[test]
