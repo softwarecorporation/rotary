@@ -2048,6 +2048,7 @@ impl Agent {
         // and a fresh attempt budget so a healed turn does not exhaust the
         // allowance for later ones.
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
+        let mut alternating = crate::guardrails::AlternatingCalls::default();
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
         let mut gate_failed = false;
@@ -2558,6 +2559,23 @@ impl Agent {
             if let Some(rails) = guardrails.as_mut() {
                 for (call, result) in tool_calls.iter().zip(results.iter()) {
                     let decision = rails.observe(&call.name, &call.arguments, result.is_error);
+                    let pairs = if rails.identical_call_count == 0 && background.is_empty() && result.spill.is_none() {
+                        alternating.observe(&call.name, &call.arguments, result)
+                    } else {
+                        alternating = Default::default();
+                        0
+                    };
+                    if pairs == 1 {
+                        let text = "The same two tool calls are returning unchanged results. Try a different approach or stop.";
+                        self.emit_recovery(&RecoveryAction::Nudge(text.into()));
+                        self.record_message(Message::user(text));
+                    } else if pairs >= rails.config.same_tool_failure_halt_after.max(2) {
+                        stopped = Some((
+                            call.name.clone(),
+                            "Two tool calls kept repeating with unchanged results.".into(),
+                        ));
+                        break;
+                    }
                     if rails.identical_call_count >= 1 {
                         let action = recover_stuck_tool(
                             rails.identical_call_count.saturating_sub(1),
@@ -6232,6 +6250,7 @@ mod tests {
     struct RepeatingProvider {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
+        alternate: bool,
     }
 
     #[cfg(feature = "providers")]
@@ -6262,9 +6281,13 @@ mod tests {
             Ok(Box::new(futures::stream::iter([
                 Ok(crate::provider::StreamEvent::Delta("working on it".into())),
                 Ok(crate::provider::StreamEvent::ToolCall(ToolCall {
-                    id: "call_1".into(),
+                    id: format!("call_{}", n + 1),
                     name: "flaky".into(),
-                    arguments: "{}".into(),
+                    arguments: if self.alternate && n % 2 == 1 {
+                        r#"{"other":true}"#.into()
+                    } else {
+                        "{}".into()
+                    },
                 })),
                 Ok(crate::provider::StreamEvent::Done),
             ])))
@@ -6307,6 +6330,7 @@ mod tests {
         agent.set_provider(Arc::new(RepeatingProvider {
             calls: Arc::clone(&provider_calls),
             limit,
+            alternate: false,
         }));
         (agent, tool_runs, provider_calls)
     }
@@ -6427,6 +6451,28 @@ mod tests {
             runs < 12,
             "guardrail did not end the turn: {runs} tool runs against a 12 iteration cap"
         );
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn guardrails_interrupt_alternating_calls_with_unchanged_results() {
+        let (mut agent, runs, calls) = looping_agent(usize::MAX);
+        agent.set_provider(Arc::new(RepeatingProvider {
+            calls,
+            limit: usize::MAX,
+            alternate: true,
+        }));
+        agent.set_guardrails(GuardrailConfig {
+            same_tool_failure_halt_after: 3,
+            ..Default::default()
+        });
+        let seen = event_sink(&mut agent);
+        agent.prompt("go").await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 8);
+        assert!(seen.lock().iter().any(|e| e == "stop:flaky"));
+        assert!(message_texts(&agent)
+            .iter()
+            .any(|m| m.contains("same two tool calls")));
     }
 
     /// A failing tool must produce an explicit re-prompt, budgeted so a turn
