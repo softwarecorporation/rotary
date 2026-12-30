@@ -155,11 +155,12 @@ fn shell_mutates(args: &str) -> bool {
 }
 
 fn segment_mutates(cmd: &str) -> bool {
-    if cmd.split_whitespace().next() == Some("find") {
-        let argv = crate::permissions::shell_argv(cmd);
-        let mut args = argv.iter().skip(1);
+    let argv = crate::permissions::shell_argv(cmd);
+    let mut args = argv.iter().map(String::as_str);
+    let command = args.next().unwrap_or_default();
+    if command == "find" {
         while let Some(arg) = args.next() {
-            match arg.as_str() {
+            match arg {
                 // A pattern or format can itself be named after an action.
                 "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
                 | "-lname" | "-ilname" | "-regex" | "-iregex" | "-printf" | "-newer"
@@ -183,7 +184,20 @@ fn segment_mutates(cmd: &str) -> bool {
         }
         return false;
     }
-    read_only_shell(cmd).map(|ro| !ro).unwrap_or(true)
+    if command == "git" {
+        return match args.next() {
+            Some("diff" | "log" | "show") => args
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--output" || arg.starts_with("--output=")),
+            Some("status" | "blame" | "rev-parse") => false,
+            _ => true,
+        };
+    }
+    const RO: &[&str] = &[
+        "ls", "cat", "head", "tail", "pwd", "echo", "true", "false", "rg", "grep", "wc", "date",
+        "whoami", "which", "type",
+    ];
+    !RO.contains(&command)
 }
 
 // Ignore a trailing comment only at an unquoted word boundary. A newline
@@ -225,25 +239,6 @@ fn extract_command(args: &str) -> Option<String> {
         .or_else(|| v.get("cmd"))
         .and_then(|x| x.as_str())
         .map(str::to_string)
-}
-
-fn read_only_shell(cmd: &str) -> Option<bool> {
-    let first = cmd.split_whitespace().next().unwrap_or("");
-    const RO: &[&str] = &[
-        "ls", "cat", "head", "tail", "pwd", "echo", "true", "false", "rg", "grep", "wc", "date",
-        "whoami", "which", "type",
-    ];
-    if RO.contains(&first) {
-        return Some(true);
-    }
-    if first == "git" {
-        let sub = cmd.split_whitespace().nth(1).unwrap_or("");
-        return Some(matches!(
-            sub,
-            "status" | "log" | "diff" | "show" | "blame" | "rev-parse"
-        ));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -334,6 +329,10 @@ mod tests {
             "true && rm file",
             "ls ; mv a b",
             "echo hi || rm file",
+            "false || git diff --no-index --output=marker /dev/null /dev/null",
+            "'git' 'diff' --output marker",
+            "git log '--output=history'",
+            "git show --output patch",
             "false || find . -maxdepth 0 -fprint marker",
             "find . -fprint0 marker",
             "find . '-fprintf' marker %p",
@@ -363,6 +362,12 @@ mod tests {
     fn compound_readonly_shell_does_not_switch() {
         for command in [
             "true && ls",
+            r#"true && "ls""#,
+            "'git' 'status'",
+            "'find' . -name '-delete'",
+            "git diff --no-index /dev/null /dev/null",
+            "git diff -- --output=filename",
+            "git diff --output-indicator-new=+",
             "false || pwd",
             "false || find . -maxdepth 0 -print",
             "find . -name '-delete' -path '-exec' -regex '-fprint'",
