@@ -132,12 +132,13 @@ impl Redactor {
 
     /// Replace every detected secret with `[REDACTED:type]`.
     pub fn redact(&self, text: &str) -> String {
-        if !self.config.enabled {
-            return text.to_string();
-        }
+        self.replacement(text).unwrap_or_else(|| text.to_owned())
+    }
+
+    fn replacement(&self, text: &str) -> Option<String> {
         let matches = self.find_secrets(text);
         if matches.is_empty() {
-            return text.to_string();
+            return None;
         }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
@@ -147,13 +148,12 @@ impl Redactor {
             cursor = m.end;
         }
         out.push_str(&text[cursor..]);
-        out
+        Some(out)
     }
 
     /// Redact in place, reusing the input buffer when possible.
     pub fn redact_in_place(&self, text: &mut String) {
-        let replacement = self.redact(text);
-        if &replacement != text {
+        if let Some(replacement) = self.replacement(text) {
             *text = replacement;
         }
     }
@@ -348,33 +348,27 @@ fn find_private_keys(text: &str, out: &mut Vec<SecretMatch>) {
 }
 
 fn find_connection_strings(text: &str, out: &mut Vec<SecretMatch>) {
-    let lower = text.to_ascii_lowercase();
-    for keyword in &["password=", "passwd=", "pwd="] {
-        let mut search_from = 0usize;
-        while search_from < text.len() {
-            let Some(rel_lower) = lower[search_from..].find(keyword) else {
-                break;
-            };
-            let start = search_from + rel_lower;
-            let value_start = start + keyword.len();
-            let mut end = value_start;
-            let bytes = text.as_bytes();
-            while end < bytes.len() {
-                let c = text[end..].chars().next().unwrap();
-                if c == ' ' || c == ';' || c == '\n' || c == '\r' || c == '\t' {
-                    break;
-                }
-                end += c.len_utf8();
-            }
-            if end > value_start {
-                out.push(SecretMatch {
-                    pattern: SecretPattern::ConnectionString,
-                    start,
-                    end,
-                    redacted: SecretPattern::ConnectionString.redacted(),
-                });
-            }
-            search_from = end.max(value_start + 1);
+    let mut end = 0;
+    for (eq, _) in text.match_indices('=') {
+        if eq < end {
+            continue;
+        }
+        let Some(keyword) = ["password", "passwd", "pwd"].into_iter().find(|key| {
+            text.as_bytes()[eq.saturating_sub(key.len())..eq].eq_ignore_ascii_case(key.as_bytes())
+        }) else {
+            continue;
+        };
+        let value_start = eq + 1;
+        end = text[value_start..]
+            .find([' ', ';', '\n', '\r', '\t'])
+            .map_or(text.len(), |offset| value_start + offset);
+        if end > value_start {
+            out.push(SecretMatch {
+                pattern: SecretPattern::ConnectionString,
+                start: eq - keyword.len(),
+                end,
+                redacted: SecretPattern::ConnectionString.redacted(),
+            });
         }
     }
 }
@@ -608,6 +602,13 @@ mod tests {
         let body2 = "server=db;pwd=p4ss;uid=admin";
         let out2 = r.redact(body2);
         assert!(out2.contains("[REDACTED:connection-string]"));
+
+        let mut mixed = "🦀=ok;PaSsWoRd=一=二;pwd=;PwD=x\tPASSWD=y\n".to_owned();
+        r.redact_in_place(&mut mixed);
+        assert_eq!(
+            mixed,
+            "🦀=ok;[REDACTED:connection-string];pwd=;[REDACTED:connection-string]\t[REDACTED:connection-string]\n"
+        );
     }
 
     #[test]

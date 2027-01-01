@@ -3322,7 +3322,7 @@ impl Agent {
                         extra_allowed_tools,
                         call,
                     );
-                    result.content = crate::secrets::Redactor::new().redact(&result.content);
+                    crate::secrets::Redactor::new().redact_in_place(&mut result.content);
                     return result;
                 }
                 let effect = tools.effect_of(&resolved_name);
@@ -3370,7 +3370,7 @@ impl Agent {
                 // Tools stamp name as id; providers need tool_call_id.
                 result.id = call.id.clone();
 
-                result.content = crate::secrets::Redactor::new().redact(&result.content);
+                crate::secrets::Redactor::new().redact_in_place(&mut result.content);
 
                 match effect {
                     ToolEffect::Read if cacheable_read && !result.is_error => {
