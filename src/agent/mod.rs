@@ -5858,6 +5858,24 @@ mod tests {
     }
 
     #[test]
+    fn request_prunes_old_tool_batch_when_arguments_exceed_budget() {
+        let mut agent = Agent::new();
+        agent.auto_compact_after = 1_000;
+        agent.append_message(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "x".into(),
+                name: "write".into(),
+                arguments: format!(r#"{{"content":"{}"}}"#, "a".repeat(3_000)),
+            }],
+        ));
+        agent.append_message(Message::tool("x", "ok"));
+        let latest = Message::user("Review the file");
+        agent.append_message(latest.clone());
+        assert_eq!(agent.request_messages(), [latest]);
+    }
+
+    #[test]
     fn request_preserves_oversized_tool_batch_after_system_reservation() {
         let mut agent = Agent::new();
         agent.auto_compact_after = 1_000;

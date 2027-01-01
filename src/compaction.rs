@@ -20,15 +20,9 @@ pub fn estimate_image_tokens() -> usize {
     IMAGE_TOKEN_COST
 }
 
-/// Estimate the token cost of a message slice using zero-allocation
-/// JSON byte counting where possible.
-///
-/// Each message contributes its role label, content, and (when present)
-/// its `tool_call_id`. We approximate the serialized JSON byte length by
-/// summing the raw field lengths plus a small fixed overhead for the
-/// structural JSON characters (`{"role":"","content":""}` and the
-/// optional `,"tool_call_id":""`), avoiding a full `serde_json::to_string`
-/// allocation per message.
+/// Estimate message and tool-call bytes without serializing the history.
+/// Count raw strings before JSON escaping, including arguments carried
+/// separately from the assistant's visible content.
 pub fn estimate_messages(messages: &[Message]) -> usize {
     const STRUCTURAL_OVERHEAD: usize = 22;
     const TOOL_CALL_OVERHEAD: usize = 18;
@@ -38,6 +32,14 @@ pub fn estimate_messages(messages: &[Message]) -> usize {
         bytes += m.content.len();
         if let Some(tid) = &m.tool_call_id {
             bytes += tid.len() + TOOL_CALL_OVERHEAD;
+        }
+        if !m.tool_calls.is_empty() {
+            bytes += r#","tool_calls":[]"#.len();
+            bytes += m.tool_calls.len() - 1; // Separating commas.
+            for call in &m.tool_calls {
+                bytes += r#"{"id":"","name":"","arguments":""}"#.len();
+                bytes += call.id.len() + call.name.len() + call.arguments.len();
+            }
         }
         bytes += STRUCTURAL_OVERHEAD;
     }
@@ -926,8 +928,8 @@ mod tests {
             Message::user("first"),
             Message::user("second"),
         ];
-        // A partial batch fits at 40; the whole batch fits at 80 but needs folding.
-        for (budget, step) in [(40, ProjectionStep::Prune), (80, ProjectionStep::Fold)] {
+        // At 40 only one result fits after steering. At 120 both calls and results fit.
+        for (budget, step) in [(40, ProjectionStep::Prune), (120, ProjectionStep::Fold)] {
             let result = project_compact(&messages, &CompactionConfig::new(30, 5, budget));
             assert_eq!(result.step, step);
             assert_eq!(result.archived, messages[..4]);
