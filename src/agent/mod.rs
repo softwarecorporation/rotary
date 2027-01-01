@@ -3163,7 +3163,8 @@ impl Agent {
                     let preview = crate::tools::spill::preview_with_reference(
                         &result.content,
                         crate::tools::spill::DEFAULT_PREVIEW_BYTES,
-                        Some(&artifact.reference),
+                        &artifact.reference,
+                        artifact.lines,
                     );
                     result.spill = Some(crate::tools::spill::SpillNotice {
                         status: crate::tools::spill::SpillStatus::Spilled,
@@ -5114,6 +5115,7 @@ mod tests {
                     arguments: serde_json::json!({
                         "reference": reference,
                         "start_line": 1171,
+                        "end_line": 2000,
                         "max_bytes": 16384,
                     })
                     .to_string(),
@@ -5125,7 +5127,7 @@ mod tests {
         assert!(results[0].content.contains("1171: needle"));
         assert!(results[0].content.contains("2000: needle"));
         assert!(results[0].spill.is_none());
-        assert!(spilled.content.contains("start_line 1171"));
+        assert!(spilled.content.contains("start_line 1171, end_line 2000"));
         let session = agent.session.read();
         assert_eq!(session.artifacts.len(), 1);
         assert_eq!(session.artifacts[0].kind, crate::session::ContextArtifactKind::Spill);
