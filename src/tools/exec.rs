@@ -685,7 +685,14 @@ fn inspect_process_group(pid: u32, timeout: Duration) -> Result<bool, String> {
             return inspect_proc_group(root, pid, timeout)
                 .map_err(|e| format!("process group inspection via /proc failed: {e}"));
         }
-        // Reserve half the observation budget for an independent, in-process scan.
+        // Avoid spawning ps on small process tables. Leave the remaining budget
+        // for ps and its independent retry if the quick scan is inconclusive.
+        let start = Instant::now();
+        let quick = (timeout / 4).min(Duration::from_millis(10));
+        if let Ok(stopped) = inspect_proc_group(root, pid, quick) {
+            return Ok(stopped);
+        }
+        let timeout = timeout.saturating_sub(start.elapsed());
         inspect_linux_group(root, pid, timeout / 2, ps(timeout / 2))
     }
     #[cfg(not(target_os = "linux"))]
