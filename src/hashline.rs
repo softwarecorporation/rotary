@@ -209,7 +209,7 @@ impl fmt::Display for HashlineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StaleTag { expected, actual } => {
-                write!(f, "stale tag: expected {expected}, file is {actual}")
+                write!(f, "stale tag: expected {expected}, file is {actual}. Call read with hashline=true and use the tag from [path#TAG].")
             }
             Self::UnseenLine { line } => write!(f, "unseen line {line}"),
             Self::ElidedLine { line } => write!(f, "elided line {line}"),
@@ -474,7 +474,16 @@ fn parse_ops(script: &str, mode: ParseMode) -> Result<Vec<Op>, HashlineError> {
             i += 1;
             continue;
         }
-        let (verb, rest) = take_verb(line, mode)?;
+        let (verb, rest) = take_verb(line, mode).map_err(|err| {
+            if matches!(ops.last(), Some(Op::Put { .. })) {
+                HashlineError::Parse(format!(
+                    "expected an operation at script line {}. For multiline PUT, start the replacement on the next line: PUT 2-3:\nfirst\nsecond",
+                    i + 1
+                ))
+            } else {
+                err
+            }
+        })?;
         match verb.as_str() {
             "REM" => {
                 ops.push(Op::Rem);
