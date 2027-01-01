@@ -262,6 +262,20 @@ fn pytest_only_skips(output: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
+fn jest_tests_skipped(output: &str) -> bool {
+    let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
+    for line in String::from_utf8_lossy(tail).lines().rev().map(str::trim) {
+        if line == "No tests found, exiting with code 0" {
+            return true;
+        }
+        if let Some(counts) = line.strip_prefix("Tests:").and_then(|s| s.strip_suffix(" total")) {
+            return !counts.contains(" passed") && !counts.contains(" failed");
+        }
+    }
+    false
+}
+
+#[cfg(feature = "builtin-tools")]
 fn bun_tests_skipped(output: &str) -> bool {
     let tail = &output.as_bytes()[output.len().saturating_sub(MAX_BYTES)..];
     let text = String::from_utf8_lossy(tail);
@@ -358,6 +372,7 @@ fn classify_command(command: &str, success_output: Option<&str>, in_script: bool
         ("go", Some("test"), _) => success_output
             .is_none_or(go_test_passed)
             .then_some(Kind::Test),
+        ("jest", _, _) if success_output.is_some_and(jest_tests_skipped) => None,
         ("bun", Some("test"), _) if success_output.is_some_and(bun_tests_skipped) => None,
         ("pytest", _, _) | ("python" | "python3", Some("-m"), Some("pytest")) => {
             if success_output.is_some_and(pytest_only_skips) {
@@ -854,6 +869,22 @@ mod tests {
             classify("npm run build", 1, ""),
             Some(Kind::Build)
         ));
+    }
+
+    #[test]
+    fn jest_empty_runs_do_not_verify_a_fix() {
+        for output in [
+            "Tests:       1 skipped, 1 total\nSnapshots:   0 total",
+            "Tests:       2 skipped, 2 total",
+            "No tests found, exiting with code 0",
+        ] {
+            assert!(classify("jest", 0, output).is_none(), "{output}");
+            let wrapped = format!("> test\n> jest\n--- stderr ---\n{output}");
+            assert!(classify("npm test", 0, &wrapped).is_none());
+            assert!(matches!(classify("jest", 1, output), Some(Kind::Test)));
+        }
+        let mixed = "Tests: 1 skipped, 1 total\nTests: 1 skipped, 1 passed, 2 total";
+        assert!(matches!(classify("jest", 0, mixed), Some(Kind::Test)));
     }
 
     #[test]
