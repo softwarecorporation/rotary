@@ -556,7 +556,7 @@ async fn wait_and_drain(
             let mut error = format!("command timed out after {}s", timeout.as_secs());
             if !stdout.is_empty() || !stderr.is_empty() {
                 error.push_str("\nPartial output:\n");
-                append_output(&mut error, &stdout, &stderr);
+                append_output(&mut error, stdout, &stderr);
             }
             Err(error)
         }
@@ -564,10 +564,16 @@ async fn wait_and_drain(
 }
 
 #[cfg(feature = "builtin-tools")]
-fn append_output(result: &mut String, stdout: &[u8], stderr: &[u8]) {
-    result.push_str(&String::from_utf8_lossy(stdout));
+fn append_output(result: &mut String, stdout: Vec<u8>, stderr: &[u8]) {
+    let has_stdout = !stdout.is_empty();
+    if result.is_empty() {
+        *result = String::from_utf8(stdout)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    } else {
+        result.push_str(&String::from_utf8_lossy(&stdout));
+    }
     if !stderr.is_empty() {
-        if !stdout.is_empty() {
+        if has_stdout {
             result.push_str("\n--- stderr ---\n");
         }
         result.push_str(&String::from_utf8_lossy(stderr));
@@ -661,7 +667,7 @@ async fn run_bash_with_retry(
         } else {
             format!("(exit code: {exit_code})\n")
         };
-        append_output(&mut result, &stdout_buf, &stderr_buf);
+        append_output(&mut result, stdout_buf, &stderr_buf);
         if result.is_empty() {
             result.push_str("(no output)");
         }
