@@ -331,7 +331,7 @@ pub fn apply(
     // Visibility follows the current buffer. The trailing entry preserves
     // whether the tagged snapshot allowed MV to the end-of-file position.
     let mut known: Vec<bool> = (1..=lines.len() + 1).map(|n| visible.allows(n)).collect();
-    for op in ops {
+    for op in &ops {
         apply_op(&mut lines, &mut known, op)?;
     }
     let mut next = lines.join(eol);
@@ -378,17 +378,21 @@ fn check_current_range(start: usize, end: usize, len: usize) -> Result<(), Hashl
     Ok(())
 }
 
-fn apply_op(lines: &mut Vec<String>, known: &mut Vec<bool>, op: Op) -> Result<(), HashlineError> {
-    match op {
+fn apply_op<'a>(
+    lines: &mut Vec<&'a str>,
+    known: &mut Vec<bool>,
+    op: &'a Op,
+) -> Result<(), HashlineError> {
+    match *op {
         Op::Rem => Ok(()),
         Op::Put {
             start,
             end,
-            lines: repl,
+            lines: ref repl,
         } => {
             check_visible(start, end, known)?;
             known.splice(start - 1..end, std::iter::repeat_n(true, repl.len()));
-            lines.splice(start - 1..end, repl);
+            lines.splice(start - 1..end, repl.iter().map(String::as_str));
             Ok(())
         }
         Op::Cut { start, end } => {
@@ -410,41 +414,30 @@ fn apply_op(lines: &mut Vec<String>, known: &mut Vec<bool>, op: Op) -> Result<()
                     "MV dest inside source range".into(),
                 ));
             }
-            let block: Vec<String> = lines[start - 1..end].to_vec();
             let len = end - start + 1;
-            known.drain(start - 1..end);
-            lines.drain(start - 1..end);
-            let insert_at = if dest > end { dest - 1 - len } else { dest - 1 };
-            if insert_at > lines.len() {
-                return Err(HashlineError::OutOfRange { line: dest });
-            }
-            // Every source line was checked above, so the moved block is known.
-            known.splice(insert_at..insert_at, std::iter::repeat_n(true, len));
-            for (i, line) in block.into_iter().enumerate() {
-                lines.insert(insert_at + i, line);
+            if dest > end {
+                lines[start - 1..dest - 1].rotate_left(len);
+                known[start - 1..dest - 1].rotate_left(len);
+            } else {
+                lines[dest - 1..end].rotate_right(len);
+                known[dest - 1..end].rotate_right(len);
             }
             Ok(())
         }
     }
 }
 
-fn split_keep(content: &str) -> (Vec<String>, bool, &'static str) {
-    if content.is_empty() {
-        return (Vec::new(), false, "\n");
-    }
+fn split_keep(content: &str) -> (Vec<&str>, bool, &'static str) {
     let eol = if content.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
     let ended = content.ends_with('\n');
-    let mut lines: Vec<String> = content
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r').to_string())
+    let lines = content
+        .split_terminator('\n')
+        .map(|l| l.trim_end_matches('\r'))
         .collect();
-    if ended {
-        lines.pop();
-    }
     (lines, ended, eol)
 }
 
