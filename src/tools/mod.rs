@@ -595,14 +595,19 @@ mod tests {
         assert_eq!(matched.content, "(no matches)");
 
         std::fs::File::create(src.join("one-more")).unwrap();
-        for result in [
-            fs::exec_find(ctx.clone(), args.into()).await,
-            fs::exec_grep(ctx, args.into()).await,
-        ] {
-            assert!(!result.is_error);
-            assert!(result.content.contains("partial"), "{}", result.content);
-            assert!(result.content.contains("path"), "{}", result.content);
-        }
+        let matched = fs::exec_grep(ctx.clone(), args.into()).await;
+        assert!(!matched.is_error);
+        assert!(matched.content.contains("partial"));
+        assert!(matched.content.contains("path"));
+
+        let miss = fs::exec_find(ctx.clone(), args.into()).await;
+        assert_eq!(miss.content, "(no files found)");
+        let found = fs::exec_find(ctx.clone(), r#"{"pattern":"one-more"}"#.into()).await;
+        assert!(std::path::Path::new(&found.content).ends_with("one-more"));
+        assert!(!found.content.contains("partial"));
+        let all = fs::exec_find(ctx, r#"{"pattern":"*"}"#.into()).await;
+        assert!(all.content.starts_with("(partial search:"));
+        assert_eq!(all.content.lines().count(), 101);
     }
 
     #[tokio::test]
