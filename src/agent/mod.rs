@@ -1872,7 +1872,7 @@ impl Agent {
 
     /// Estimated tokens of the durable session plus the system prompt.
     pub fn context_tokens(&self) -> usize {
-        estimate_messages(&self.session.read().provider_messages())
+        self.session.read().provider_tokens()
             + self
                 .system_prompt
                 .as_deref()
@@ -5943,6 +5943,27 @@ mod tests {
         assert_eq!(agent.message_count(), 1);
         assert_eq!(agent.context_tokens(), session_tokens);
         assert_ne!(estimate_messages(&agent.messages.read()), session_tokens);
+
+        agent.append_message(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "call".into(),
+                name: "edit".into(),
+                arguments: "x".repeat(1000),
+            }],
+        ));
+        agent.append_message(Message::tool("call", "changed"));
+        {
+            let mut session = agent.session.write();
+            let first = session.entries[0].id;
+            session.record_projection(crate::session::SessionProjection {
+                summary: "résumé of previous work".into(),
+                archived_ids: vec![first],
+                step: Default::default(),
+            });
+        }
+        let visible = agent.session.read().provider_messages();
+        assert_eq!(agent.context_tokens(), estimate_messages(&visible));
     }
 
     #[cfg(feature = "providers")]

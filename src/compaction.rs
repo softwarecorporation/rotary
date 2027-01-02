@@ -24,26 +24,34 @@ pub fn estimate_image_tokens() -> usize {
 /// Count raw strings before JSON escaping, including arguments carried
 /// separately from the assistant's visible content.
 pub fn estimate_messages(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| message_bytes(m.role, &m.content, m.tool_call_id.as_deref(), &m.tool_calls))
+        .sum::<usize>()
+        .div_ceil(3)
+}
+
+pub(crate) fn message_bytes(
+    role: Role,
+    content: &str,
+    tool_id: Option<&str>,
+    calls: &[crate::agent::ToolCall],
+) -> usize {
     const STRUCTURAL_OVERHEAD: usize = 22;
     const TOOL_CALL_OVERHEAD: usize = 18;
-    let mut bytes: usize = 0;
-    for m in messages {
-        bytes += m.role.to_string().len();
-        bytes += m.content.len();
-        if let Some(tid) = &m.tool_call_id {
-            bytes += tid.len() + TOOL_CALL_OVERHEAD;
-        }
-        if !m.tool_calls.is_empty() {
-            bytes += r#","tool_calls":[]"#.len();
-            bytes += m.tool_calls.len() - 1; // Separating commas.
-            for call in &m.tool_calls {
-                bytes += r#"{"id":"","name":"","arguments":""}"#.len();
-                bytes += call.id.len() + call.name.len() + call.arguments.len();
-            }
-        }
-        bytes += STRUCTURAL_OVERHEAD;
+    let mut bytes = role.as_str().len() + content.len() + STRUCTURAL_OVERHEAD;
+    if let Some(tid) = tool_id {
+        bytes += tid.len() + TOOL_CALL_OVERHEAD;
     }
-    bytes.div_ceil(3)
+    if !calls.is_empty() {
+        bytes += r#","tool_calls":[]"#.len();
+        bytes += calls.len() - 1; // Separating commas.
+        for call in calls {
+            bytes += r#"{"id":"","name":"","arguments":""}"#.len();
+            bytes += call.id.len() + call.name.len() + call.arguments.len();
+        }
+    }
+    bytes
 }
 
 /// Severity of a [`CompactionMarker`]: critical markers must survive
