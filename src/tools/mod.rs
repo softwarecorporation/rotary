@@ -627,6 +627,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edit_miss_locates_only_a_unique_prefix_without_echoing_file_contents() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Arc::new(ToolContext::new(tmp.path()));
+        let path = tmp.path().join("edit.txt");
+        let text = "intro\nfunction calculate() {\n    café = private_value\n";
+        let args = r#"{"path":"edit.txt","old_string":"function calculate() {\n    café = other","new_string":"replacement"}"#;
+        std::fs::write(&path, text).unwrap();
+        let miss = fs::exec_edit(ctx.clone(), args.into()).await;
+        assert!(miss.is_error);
+        assert!(miss.content.contains("line 3, column 12"), "{}", miss.content);
+        assert!(!miss.content.contains("private_value"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        std::fs::write(&path, text.repeat(2)).unwrap();
+        let ambiguous = fs::exec_edit(ctx, args.into()).await;
+        assert!(ambiguous.is_error);
+        assert_eq!(ambiguous.content, "old_string not found in file");
+    }
+
+    #[tokio::test]
     async fn test_bash() {
         let tmp = TempDir::new().unwrap();
         let ctx = Arc::new(ToolContext::new(tmp.path()));

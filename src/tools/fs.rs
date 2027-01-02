@@ -225,6 +225,27 @@ pub(crate) fn exec_edit(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
         };
         let occurrences = content.matches(&old_string).count();
         if occurrences == 0 {
+            // Locate a failed edit without disclosing file text or relaxing exact matching.
+            if let Some((end, _)) = old_string.char_indices().nth(24) {
+                let prefix = &old_string[..end];
+                if let Some(start) = content
+                    .find(prefix)
+                    .filter(|&i| content.rfind(prefix) == Some(i))
+                {
+                    let common = content[start..]
+                        .chars()
+                        .zip(old_string.chars())
+                        .take_while(|(a, b)| a == b)
+                        .map(|(c, _)| c.len_utf8())
+                        .sum::<usize>();
+                    let before = &content[..start + common];
+                    let line = 1 + before.matches('\n').count();
+                    let column = 1 + before.rsplit('\n').next().unwrap_or_default().chars().count();
+                    return ToolResult::err("edit", format!(
+                        "old_string not found in file; unique prefix diverges at line {line}, column {column}. Re-read that line before retrying."
+                    ));
+                }
+            }
             return ToolResult::err("edit", "old_string not found in file");
         }
         if occurrences > 1 {
