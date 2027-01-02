@@ -981,35 +981,33 @@ fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<Strin
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        let lines: Vec<&str> = text.lines().collect();
+        let mut lines = text.lines().enumerate().peekable();
+        let mut before = std::collections::VecDeque::new();
         let path_str = path.to_string_lossy();
-        for (idx, line) in lines.iter().enumerate() {
-            if matches >= 100 {
-                break;
-            }
-            if !re.is_match(line) {
-                continue;
-            }
-            let line_number = idx + 1;
-            if context > 0 {
-                let start = idx.saturating_sub(context);
-                for (i, ctx_line) in lines[start..idx].iter().enumerate() {
-                    let num = start + i + 1;
+        while matches < 100 {
+            let Some((idx, line)) = lines.next() else { break };
+            if re.is_match(line) {
+                for (i, ctx_line) in before.iter().enumerate() {
+                    let num = idx - before.len() + i + 1;
                     out.push_str(&format!("  {num:>6}\t{path_str}\t{ctx_line}\n"));
                 }
-            }
-            out.push_str(&format!("> {line_number:>6}\t{path_str}\t{line}\n"));
-            if context > 0 {
-                let end = (idx + 1 + context).min(lines.len());
-                for (i, ctx_line) in lines[idx + 1..end].iter().enumerate() {
-                    let num = line_number + 1 + i;
+                let line_number = idx + 1;
+                out.push_str(&format!("> {line_number:>6}\t{path_str}\t{line}\n"));
+                for (i, ctx_line) in lines.clone().take(context) {
+                    let num = i + 1;
                     out.push_str(&format!("  {num:>6}\t{path_str}\t{ctx_line}\n"));
                 }
-                if end > idx + 1 {
+                if context > 0 && lines.peek().is_some() {
                     out.push_str("  ---\n");
                 }
+                matches += 1;
             }
-            matches += 1;
+            if context > 0 {
+                if before.len() == context {
+                    before.pop_front();
+                }
+                before.push_back(line);
+            }
         }
     }
     Ok(search_output(out, "(no matches)", partial))
