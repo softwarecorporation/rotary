@@ -223,17 +223,23 @@ pub(crate) fn exec_edit(ctx: Arc<ToolContext>, args: String) -> ToolFuture {
             Ok(c) => c,
             Err(e) => return ToolResult::err("edit", format!("read failed: {e}")),
         };
-        let occurrences = content.matches(&old_string).count();
-        if occurrences == 0 {
+        let mut matches = content.match_indices(&old_string);
+        let Some((start, matched)) = matches.next() else {
             return ToolResult::err("edit", "old_string not found in file");
-        }
+        };
+        let occurrences = 1 + matches.count();
         if occurrences > 1 {
             return ToolResult::err(
                 "edit",
                 format!("old_string found {occurrences} times — must be unique"),
             );
         }
-        let new_content = content.replacen(&old_string, &new_string, 1);
+        let new_content = [
+            &content[..start],
+            &new_string,
+            &content[start + matched.len()..],
+        ]
+        .concat();
         match write_file(&ctx, &path, &full, Some(&content), &new_content).await {
             Ok(_) => ToolResult::ok("edit", format!("edited {path}")),
             Err(e) => ToolResult::err("edit", format!("write failed: {e}")),
