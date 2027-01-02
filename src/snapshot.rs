@@ -69,8 +69,7 @@ impl FileVersionGuard {
     }
 
     pub fn observe_path(&mut self, path: &Path) -> std::io::Result<()> {
-        let bytes = std::fs::read(path)?;
-        self.observe(path, &bytes);
+        self.observed.insert(path.to_owned(), digest_path(path)?);
         Ok(())
     }
 
@@ -78,8 +77,8 @@ impl FileVersionGuard {
         let Some(expected) = self.observed.get(path) else {
             return Ok(());
         };
-        let current = match std::fs::read(path) {
-            Ok(bytes) => digest_bytes(&bytes),
+        let current = match digest_path(path) {
+            Ok(digest) => digest,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!("stale observed file {} (missing)", path.display()));
             }
@@ -95,11 +94,14 @@ impl FileVersionGuard {
     }
 }
 
+pub(crate) fn digest_path(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub fn digest_bytes(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -121,11 +123,15 @@ mod tests {
     fn version_guard_allows_unobserved_and_matching() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
-        std::fs::write(&path, b"a").unwrap();
+        let mut bytes = vec![0xff; 65537];
+        std::fs::write(&path, &bytes).unwrap();
         let mut guard = FileVersionGuard::new();
         assert!(guard.check(&path).is_ok());
-        guard.observe(&path, b"a");
+        guard.observe(&path, &bytes);
         assert!(guard.check(&path).is_ok());
+        *bytes.last_mut().unwrap() = 0;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(guard.check(&path).unwrap_err().contains("digest changed"));
     }
 
     #[test]
