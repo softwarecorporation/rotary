@@ -2067,9 +2067,15 @@ impl Agent {
             }
             self.emit(Event::TurnStart { turn: iteration });
 
-            // Deliver results from backgrounded calls that finished since the
-            // last model round, so this round sees them.
-            for result in background.reap_finished() {
+            let remaining = self.max_tool_iterations - iteration;
+            let final_reply = self.feedback.is_some() && remaining == 1;
+            // No further response can incorporate late results after the final reply.
+            let ready = if final_reply {
+                background.drain_all().await
+            } else {
+                background.reap_finished()
+            };
+            for result in ready {
                 self.deliver_background_result(&ctx, result);
                 overlays.background_results += 1;
             }
@@ -2115,7 +2121,11 @@ impl Agent {
                 system
             };
 
-            let tool_definitions = self.model_tool_definitions();
+            let tool_definitions = if final_reply {
+                Vec::new()
+            } else {
+                self.model_tool_definitions()
+            };
             #[cfg(feature = "providers")]
             let mut messages = Vec::new();
             #[cfg(not(feature = "providers"))]
@@ -2171,7 +2181,6 @@ impl Agent {
                                 if let Some(warning) = warning {
                                     messages.push(Message::user(warning));
                                 }
-                                let remaining = self.max_tool_iterations - iteration;
                                 if self.feedback.is_some() && remaining <= 10 {
                                     let guidance = match remaining {
                                         1 => "This is the final response. Report verified results and unfinished work without calling tools.",
@@ -2302,10 +2311,15 @@ impl Agent {
                 content: assistant_content.clone(),
             });
 
-            self.record_message(Message::assistant_with_tools(
-                assistant_content.clone(),
-                tool_calls.clone(),
-            ));
+            // A provider can still emit calls without schemas. Never persist an
+            // unpaired call or run an edit the model has no response left to check.
+            let unexpected_calls = final_reply && !tool_calls.is_empty();
+            if !unexpected_calls {
+                self.record_message(Message::assistant_with_tools(
+                    assistant_content.clone(),
+                    tool_calls.clone(),
+                ));
+            }
 
             let input_tokens = estimate_messages(&messages)
                 + system
@@ -2326,6 +2340,11 @@ impl Agent {
                 context_window,
                 auto_compact_at,
             });
+            if unexpected_calls {
+                let reason = "tool calls are not allowed in the final response".to_string();
+                self.emit(Event::BudgetExceeded { reason: reason.clone() });
+                return Err(AgentError::BudgetExceeded(reason));
+            }
             if let Some(reason) = self.check_budget() {
                 self.emit(Event::BudgetExceeded {
                     reason: reason.clone(),
@@ -6388,6 +6407,19 @@ mod tests {
             alternate: false,
         }));
         (agent, tool_runs, provider_calls)
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn final_feedback_response_cannot_run_an_unreviewed_tool() {
+        let (mut agent, runs, calls) = looping_agent(2);
+        agent.set_feedback_enabled(true);
+        agent.max_tool_iterations = 2;
+        let result = agent.prompt("finish the task").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(matches!(result, Err(AgentError::BudgetExceeded(_))));
+        agent.prompt("continue").await.unwrap();
     }
 
     /// Collects event labels so a test can assert on what the host would see.
