@@ -556,6 +556,15 @@ mod tests {
         assert!(file.content.contains("other()"), "{}", file.content);
         assert!(!file.content.contains("sibling.rs"), "{}", file.content);
 
+        std::fs::write(tmp.path().join("overlap.txt"), "old\r\nprev\r\nhit1\r\nhit2").unwrap();
+        let overlap = fs::exec_grep(
+            ctx.clone(),
+            r#"{"pattern":"hit","path":"overlap.txt","context":1}"#.into(),
+        )
+        .await;
+        let displayed: Vec<_> = overlap.content.lines().map(|line| line.rsplit('\t').next().unwrap()).collect();
+        assert_eq!(displayed, ["prev", "hit1", "hit2", "  ---", "hit1", "hit2"]);
+
         let miss = fs::exec_grep(
             ctx.clone(),
             r#"{"pattern":"find_me_.*","path":"needle.rs"}"#.to_string(),
