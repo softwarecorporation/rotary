@@ -20,28 +20,38 @@ pub fn estimate_image_tokens() -> usize {
     IMAGE_TOKEN_COST
 }
 
-/// Estimate the token cost of a message slice using zero-allocation
-/// JSON byte counting where possible.
-///
-/// Each message contributes its role label, content, and (when present)
-/// its `tool_call_id`. We approximate the serialized JSON byte length by
-/// summing the raw field lengths plus a small fixed overhead for the
-/// structural JSON characters (`{"role":"","content":""}` and the
-/// optional `,"tool_call_id":""`), avoiding a full `serde_json::to_string`
-/// allocation per message.
+/// Estimate message and tool-call bytes without serializing the history.
+/// Count raw strings before JSON escaping, including arguments carried
+/// separately from the assistant's visible content.
 pub fn estimate_messages(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| message_bytes(m.role, &m.content, m.tool_call_id.as_deref(), &m.tool_calls))
+        .sum::<usize>()
+        .div_ceil(3)
+}
+
+pub(crate) fn message_bytes(
+    role: Role,
+    content: &str,
+    tool_id: Option<&str>,
+    calls: &[crate::agent::ToolCall],
+) -> usize {
     const STRUCTURAL_OVERHEAD: usize = 22;
     const TOOL_CALL_OVERHEAD: usize = 18;
-    let mut bytes: usize = 0;
-    for m in messages {
-        bytes += m.role.to_string().len();
-        bytes += m.content.len();
-        if let Some(tid) = &m.tool_call_id {
-            bytes += tid.len() + TOOL_CALL_OVERHEAD;
-        }
-        bytes += STRUCTURAL_OVERHEAD;
+    let mut bytes = role.as_str().len() + content.len() + STRUCTURAL_OVERHEAD;
+    if let Some(tid) = tool_id {
+        bytes += tid.len() + TOOL_CALL_OVERHEAD;
     }
-    bytes.div_ceil(3)
+    if !calls.is_empty() {
+        bytes += r#","tool_calls":[]"#.len();
+        bytes += calls.len() - 1; // Separating commas.
+        for call in calls {
+            bytes += r#"{"id":"","name":"","arguments":""}"#.len();
+            bytes += call.id.len() + call.name.len() + call.arguments.len();
+        }
+    }
+    bytes
 }
 
 /// Severity of a [`CompactionMarker`]: critical markers must survive
@@ -926,8 +936,8 @@ mod tests {
             Message::user("first"),
             Message::user("second"),
         ];
-        // A partial batch fits at 40; the whole batch fits at 80 but needs folding.
-        for (budget, step) in [(40, ProjectionStep::Prune), (80, ProjectionStep::Fold)] {
+        // At 40 only one result fits after steering. At 120 both calls and results fit.
+        for (budget, step) in [(40, ProjectionStep::Prune), (120, ProjectionStep::Fold)] {
             let result = project_compact(&messages, &CompactionConfig::new(30, 5, budget));
             assert_eq!(result.step, step);
             assert_eq!(result.archived, messages[..4]);

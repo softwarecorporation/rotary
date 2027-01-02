@@ -274,6 +274,28 @@ impl Session {
             .collect()
     }
 
+    pub(crate) fn provider_tokens(&self) -> usize {
+        use crate::compaction::message_bytes;
+        let archived = self.archived_ids();
+        let mut bytes = 0;
+        for entry in &self.entries {
+            if !archived.contains(&entry.id) {
+                bytes += message_bytes(
+                    entry.role,
+                    &entry.content,
+                    entry.tool_call_id.as_deref(),
+                    &entry.tool_calls,
+                );
+            }
+        }
+        for projection in &self.projections {
+            if !projection.summary.is_empty() {
+                bytes += message_bytes(Role::System, &projection.summary, None, &[]);
+            }
+        }
+        bytes.div_ceil(3)
+    }
+
     /// Provider reconstruction: drop archived turns and insert persisted summaries.
     pub fn provider_messages(&self) -> Vec<Message> {
         let archived = self.archived_ids();
