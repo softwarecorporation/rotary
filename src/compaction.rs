@@ -304,11 +304,15 @@ fn prune_window(messages: &[Message], config: &CompactionConfig) -> (usize, usiz
 
 /// Prune oldest non-prefix turns. Session itself stays append-only; this is a projection.
 pub fn prune_messages(messages: &[Message], config: &CompactionConfig) -> ProjectionResult {
-    let prefix = PrefixShape::from_messages(messages);
-    let total = estimate_messages(messages);
+    prune_owned(messages.to_vec(), config)
+}
+
+fn prune_owned(mut messages: Vec<Message>, config: &CompactionConfig) -> ProjectionResult {
+    let prefix = PrefixShape::from_messages(&messages);
+    let total = estimate_messages(&messages);
     if total <= config.trigger_threshold {
         return ProjectionResult {
-            messages: messages.to_vec(),
+            messages,
             archived: Vec::new(),
             step: ProjectionStep::None,
             prefix,
@@ -316,20 +320,16 @@ pub fn prune_messages(messages: &[Message], config: &CompactionConfig) -> Projec
             summary: String::new(),
         };
     }
-    let (system_end, removable_end) = prune_window(messages, config);
-    let archived = messages[system_end..removable_end].to_vec();
+    let (system_end, removable_end) = prune_window(&messages, config);
+    let archived: Vec<_> = messages.drain(system_end..removable_end).collect();
     let step = if archived.is_empty() {
         ProjectionStep::None
     } else {
         ProjectionStep::Prune
     };
-    let mut projected =
-        Vec::with_capacity(system_end + messages.len().saturating_sub(removable_end));
-    projected.extend_from_slice(&messages[..system_end]);
-    projected.extend_from_slice(&messages[removable_end..]);
-    let remaining_tokens = estimate_messages(&projected);
+    let remaining_tokens = estimate_messages(&messages);
     ProjectionResult {
-        messages: projected,
+        messages,
         archived,
         step,
         prefix,
@@ -347,16 +347,16 @@ fn fold_projected(pruned: ProjectionResult, config: &CompactionConfig) -> Projec
     if foldable_end == system_end {
         return pruned;
     }
-    let folded = pruned.messages[system_end..foldable_end].to_vec();
-    let summary = summarize_removed(&folded);
+    let mut messages = pruned.messages;
+    let summary = summarize_removed(&messages[system_end..foldable_end]);
     let mut archived = pruned.archived;
-    archived.extend(folded);
-    let mut messages = Vec::with_capacity(system_end + 1 + pruned.messages.len() - foldable_end);
-    messages.extend_from_slice(&pruned.messages[..system_end]);
+    archived.extend(messages.drain(system_end..foldable_end));
     if !summary.is_empty() {
-        messages.push(Message::system(format!("[context compacted] {summary}")));
+        messages.insert(
+            system_end,
+            Message::system(format!("[context compacted] {summary}")),
+        );
     }
-    messages.extend_from_slice(&pruned.messages[foldable_end..]);
     let remaining_tokens = estimate_messages(&messages);
     ProjectionResult {
         messages,
@@ -370,7 +370,11 @@ fn fold_projected(pruned: ProjectionResult, config: &CompactionConfig) -> Projec
 
 /// Prune first. Fold only when prune still cannot fit the trigger threshold.
 pub fn project_compact(messages: &[Message], config: &CompactionConfig) -> ProjectionResult {
-    let pruned = prune_messages(messages, config);
+    project_owned(messages.to_vec(), config)
+}
+
+pub(crate) fn project_owned(messages: Vec<Message>, config: &CompactionConfig) -> ProjectionResult {
+    let pruned = prune_owned(messages, config);
     if pruned.step == ProjectionStep::None || pruned.remaining_tokens <= config.trigger_threshold {
         return pruned;
     }

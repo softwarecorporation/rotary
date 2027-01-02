@@ -32,7 +32,7 @@ impl SteeringHandle {
 }
 
 use crate::compaction::{
-    apply_compaction_result, compact_messages_semantically, estimate_messages, project_compact,
+    apply_compaction_result, compact_messages_semantically, estimate_messages, project_owned,
     CompactionConfig, CompactionResult, RavenArchive,
 };
 use crate::cost::{PricingRegistry, SessionCost, TokenUsage};
@@ -1617,7 +1617,7 @@ impl Agent {
         let tokens = estimate_messages(&msgs);
         let config = self.compaction_config();
         let messages = if tokens >= config.trigger_threshold {
-            project_compact(&msgs, &config).messages
+            project_owned(msgs, &config).messages
         } else {
             msgs
         };
@@ -3402,7 +3402,7 @@ impl Agent {
                 .as_deref()
                 .map(crate::compaction::estimate_tokens)
                 .unwrap_or(0);
-        let proj = project_compact(&source, &self.compaction_config());
+        let proj = project_owned(source, &self.compaction_config());
         if proj.archived.is_empty() && proj.step == crate::compaction::ProjectionStep::None {
             return;
         }
