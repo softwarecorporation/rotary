@@ -2599,7 +2599,7 @@ impl Agent {
                         let text = if batch_matches == 2 {
                             "The same two batches of tool calls are returning unchanged results. Try a different approach or stop."
                         } else {
-                            "The same two tool calls are returning unchanged results. Try a different approach or stop."
+                            "The same two tool calls returned unchanged results. Before calling another tool, briefly state what you learned and which part of the request remains. Then take a different step."
                         };
                         self.emit_recovery(&RecoveryAction::Nudge(text.into()));
                         self.record_message(Message::user(text));
