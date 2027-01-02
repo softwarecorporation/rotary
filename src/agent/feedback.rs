@@ -548,6 +548,8 @@ pub(super) struct State {
 impl Agent {
     /// Opt into response countdowns, post-edit syntax checks and summaries of
     /// explicit bash checks for this agent and workers spawned with its authority.
+    /// The last response is reserved for reporting results. With a one-response
+    /// limit, the model cannot run tools.
     /// Disabled by default. No additional commands or filesystem reads are issued.
     pub fn set_feedback_enabled(&mut self, enabled: bool) {
         if enabled != self.feedback.is_some() {
