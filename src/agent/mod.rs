@@ -422,6 +422,7 @@ struct RequestOverlays {
 #[derive(Default)]
 struct OverlayAnchor {
     index: usize,
+    steering_from: usize,
     content: String,
     background_results: usize,
 }
@@ -434,13 +435,15 @@ impl OverlayAnchor {
             || messages
                 .get(self.index)
                 .is_none_or(|m| m.role != Role::Assistant)
-            || messages[self.index..]
+            || messages.len() < self.steering_from
+            || messages[self.steering_from..]
                 .iter()
                 .filter(|m| m.role == Role::User)
                 .count()
                 != background_results - self.background_results
         {
             self.index = messages.len();
+            self.steering_from = messages.len();
             self.content.clone_from(&content);
             self.background_results = background_results;
         }
@@ -1631,10 +1634,23 @@ impl Agent {
     fn request_messages_with_overlays(&self, overlays: &mut RequestOverlays) -> Vec<Message> {
         let mut messages = self.request_messages();
         if self.todo_config.is_some() {
-            let state = serde_json::to_string(&*self.todo_state.read()).unwrap_or_default();
+            let todos = self.todo_state.read();
+            let state = serde_json::to_string(&*todos).unwrap_or_default();
             let overlay = format!(
                 "<engine_todo_state>\nCurrent engine-owned todo state (authoritative, not a request to update it).\n{state}\n</engine_todo_state>"
             );
+            // An unused todo list can stay after the original prompt. A clear or
+            // other todo call needs the current snapshot after the tool result.
+            if overlays.todo.content.is_empty()
+                && todos.items.is_empty()
+                && messages.first().is_some_and(|m| m.role == Role::User)
+                && messages.get(1).is_some_and(|m| m.role == Role::Assistant)
+                && !messages.iter().flat_map(|m| &m.tool_calls).any(|c| c.name == "todo")
+            {
+                overlays.todo.index = 1;
+                overlays.todo.steering_from = messages.len();
+                overlays.todo.content.clone_from(&overlay);
+            }
             overlays
                 .todo
                 .insert(&mut messages, overlay, overlays.background_results);
@@ -6170,11 +6186,37 @@ mod tests {
             requests: Arc::clone(&requests),
         }));
         agent.prompt("finish the task").await.unwrap();
+        agent.prompt("review the changes").await.unwrap();
         let requests = requests.lock();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert!(requests[0].last().unwrap().content.starts_with("<engine_todo_state>"));
         assert!(requests[1].starts_with(&requests[0]));
         assert_eq!(requests[1].last().unwrap().role, Role::Tool);
+        // Even a rejected todo call prevents reuse across prompts.
+        assert_eq!(requests[2].last(), requests[0].last());
+    }
+
+    #[cfg(feature = "providers")]
+    #[tokio::test]
+    async fn empty_todos_preserve_the_provider_prefix_across_prompts() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut agent = Agent::new();
+        agent.set_todo_config(TodoConfig::default());
+        agent.set_provider(Arc::new(AsyncTurnProvider {
+            call: ToolCall {
+                id: "read-1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"README.md"}"#.into(),
+            },
+            rounds: Default::default(),
+            seen: seen.clone(),
+        }));
+        agent.prompt("finish the task").await.unwrap();
+        agent.prompt("review the changes").await.unwrap();
+        let requests = seen.lock();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].starts_with(&requests[1]));
+        assert_eq!(requests[2].last().unwrap(), "review the changes");
     }
 
     #[cfg(all(unix, feature = "providers", feature = "builtin-tools"))]
