@@ -222,7 +222,10 @@ fn retrieve(
             }
         }
         matched = true;
-        if !append_bounded(&mut output, &format!("{line_number}: {line}\n"), max_bytes) {
+        if !append_bounded(&mut output, &format!("{line_number}: "), max_bytes)
+            || !append_bounded(&mut output, line, max_bytes)
+            || !append_bounded(&mut output, "\n", max_bytes)
+        {
             const NOTICE: &str = "\n…[output truncated]";
             if let Some((end, hint)) = continuation {
                 output.truncate(end);
