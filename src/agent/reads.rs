@@ -1,6 +1,6 @@
 //! Per-context observations. Only inline lines of the same file revision
 //! contribute to overwrite coverage, independently of repeat suppression.
-use crate::snapshot::digest_bytes;
+use crate::snapshot::{digest_bytes, digest_path};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -251,7 +251,7 @@ impl ReadTracker {
                         || !path
                             .metadata()
                             .is_ok_and(|m| m.is_file() && m.len() == *len)
-                        || !std::fs::read(path).is_ok_and(|bytes| digest_bytes(&bytes) == *digest)
+                        || !digest_path(path).is_ok_and(|current| current == *digest)
                 })
                 .collect::<Vec<_>>()
         })
