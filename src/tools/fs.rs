@@ -861,10 +861,10 @@ fn skip_dir_name(name: &str) -> bool {
 }
 
 #[cfg(feature = "builtin-tools")]
-const SEARCH_FILE_LIMIT: usize = 2_000;
+const GREP_FILE_LIMIT: usize = 2_000;
 
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
-fn walk_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> bool {
+fn walk_files(root: &std::path::Path, stop: &mut impl FnMut(std::path::PathBuf) -> bool) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
     };
@@ -874,26 +874,23 @@ fn walk_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> bool
             continue;
         };
         if ft.is_dir() {
-            if !skip_dir_name(&entry.file_name().to_string_lossy()) && walk_files(&path, out) {
+            if !skip_dir_name(&entry.file_name().to_string_lossy()) && walk_files(&path, stop) {
                 return true;
             }
-        } else if ft.is_file() {
-            if out.len() == SEARCH_FILE_LIMIT {
-                return true;
-            }
-            out.push(path);
+        } else if ft.is_file() && stop(path) {
+            return true;
         }
     }
     false
 }
 
 #[cfg(feature = "builtin-tools")]
-fn search_output(mut output: String, empty: &str, partial: bool) -> String {
+fn search_output(mut output: String, empty: &str, limit: Option<String>) -> String {
     if output.is_empty() {
         output.push_str(empty);
     }
-    if partial {
-        format!("(partial search: limited to {SEARCH_FILE_LIMIT} files; narrow the path)\n{output}")
+    if let Some(limit) = limit {
+        format!("(partial search: limited to {limit}; narrow the path)\n{output}")
     } else {
         output
     }
@@ -953,7 +950,13 @@ fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<Strin
         #[cfg(feature = "fff")]
         return fff_grep(root, pattern, context);
         #[cfg(not(feature = "fff"))]
-        walk_files(&root, &mut files)
+        walk_files(&root, &mut |path| {
+            if files.len() == GREP_FILE_LIMIT {
+                return true;
+            }
+            files.push(path);
+            false
+        })
     } else {
         return Err(format!("{}: expected a file or directory", root.display()));
     };
@@ -1012,7 +1015,7 @@ fn grep(root: std::path::PathBuf, pattern: &str, context: usize) -> Result<Strin
             matches += 1;
         }
     }
-    Ok(search_output(out, "(no matches)", partial))
+    Ok(search_output(out, "(no matches)", partial.then(|| format!("{GREP_FILE_LIMIT} files"))))
 }
 
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
@@ -1031,25 +1034,32 @@ fn glob_to_regex(pattern: &str) -> Result<regex::Regex, String> {
 #[cfg(all(feature = "builtin-tools", not(feature = "fff")))]
 fn stdlib_find(root: &std::path::Path, pattern: &str) -> Result<String, String> {
     let re = glob_to_regex(pattern)?;
-    let mut files = Vec::new();
-    let partial = if root.is_file() {
-        files.push(root.to_path_buf());
-        false
-    } else {
-        walk_files(root, &mut files)
-    };
     let mut out = Vec::new();
-    for path in files {
+    let mut scanned = 0;
+    let mut limit = None;
+    let mut visit = |path: std::path::PathBuf| {
+        if scanned == 50_000 {
+            limit = Some(format!("{scanned} files"));
+            return true;
+        }
+        scanned += 1;
         let path_str = path.to_string_lossy();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if re.is_match(&path_str) || re.is_match(name) {
-            out.push(path_str.into_owned());
-            if out.len() >= 100 {
-                break;
+            if out.len() == 100 {
+                limit = Some(format!("{} matches", out.len()));
+                return true;
             }
+            out.push(path_str.into_owned());
         }
+        false
+    };
+    if root.is_file() {
+        visit(root.to_path_buf());
+    } else {
+        walk_files(root, &mut visit);
     }
-    Ok(search_output(out.join("\n"), "(no files found)", partial))
+    Ok(search_output(out.join("\n"), "(no files found)", limit))
 }
 
 #[cfg(all(test, feature = "builtin-tools"))]
