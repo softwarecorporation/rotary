@@ -38,7 +38,7 @@ use crate::compaction::{
 use crate::cost::{PricingRegistry, SessionCost, TokenUsage};
 use crate::guardrails::{
     check_empty_turn, recover_empty_turn, recover_stuck_tool, schedule_tool_calls, GuardrailConfig,
-    GuardrailDecision, RecoveryAction, SelfHealingRetry, ToolGuardrails,
+    AlternatingCalls, GuardrailDecision, RecoveryAction, SelfHealingRetry, ToolGuardrails,
 };
 use crate::hooks::HookRegistry;
 use crate::mode::{self, Profile, Scope};
@@ -406,6 +406,7 @@ struct BackgroundQueue {
     calls: Vec<BackgroundCall>,
     // Key by result slot, not provider IDs (which may repeat).
     inline_reads: std::collections::HashMap<usize, Arc<reads::ReadTracker>>,
+    spill_fingerprints: std::collections::HashMap<usize, u64>,
 }
 
 type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
@@ -2048,7 +2049,7 @@ impl Agent {
         // and a fresh attempt budget so a healed turn does not exhaust the
         // allowance for later ones.
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
-        let mut alternating = crate::guardrails::AlternatingCalls::default();
+        let mut alternating = AlternatingCalls::default();
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
         let mut gate_failed = false;
@@ -2559,11 +2560,15 @@ impl Agent {
             if let Some(rails) = guardrails.as_mut() {
                 for (index, (call, result)) in tool_calls.iter().zip(&results).enumerate() {
                     let decision = rails.observe(&call.name, &call.arguments, result.is_error);
-                    let matches = if rails.identical_call_count == 0
-                        && background.is_empty()
-                        && result.spill.is_none()
-                    {
-                        alternating.observe(&call.name, &call.arguments, result)
+                    let fingerprint = if rails.identical_call_count != 0 || !background.is_empty() {
+                        None
+                    } else if result.spill.is_some() {
+                        background.spill_fingerprints.remove(&index)
+                    } else {
+                        Some(AlternatingCalls::fingerprint(&call.name, &call.arguments, result))
+                    };
+                    let matches = if let Some(fingerprint) = fingerprint {
+                        alternating.observe(fingerprint)
                     } else {
                         alternating = Default::default();
                         0
@@ -2771,6 +2776,17 @@ impl Agent {
             .collect();
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
         let mut edits = feedback::Edits::default();
+        background.spill_fingerprints.clear();
+        let spill = |slot: usize, tool: &str, result: &mut ToolResult, queue: &mut BackgroundQueue| {
+            // A preview hides tail changes and includes a fresh locator on every call.
+            if !in_pipeline && self.guardrails.is_some() && result.spill.is_none()
+                && result.content.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES
+            {
+                let call = &calls[slot];
+                queue.spill_fingerprints.insert(slot, AlternatingCalls::fingerprint(&call.name, &call.arguments, result));
+            }
+            self.spill_tool_result(ctx, tool, result);
+        };
 
         for batch in batches {
             if ctx.cancellation.is_canceled() {
@@ -2964,7 +2980,7 @@ impl Agent {
                 match outcome {
                     Some(Some((call, result))) => {
                         let mut result = result;
-                        self.spill_tool_result(ctx, &call.name, &mut result);
+                        spill(task.idx, &call.name, &mut result, background);
                         if result.requires_approval() {
                             self.emit(Event::ApprovalRequired(
                                 crate::permissions::ApprovalRequest::from_call(
@@ -3007,7 +3023,7 @@ impl Agent {
 
         // Hosts persist ToolExecutionEnd. Only emit it once the slot is final.
         for (slot, mut result) in background.reclaim_open() {
-            self.spill_tool_result(ctx, &calls[slot].name, &mut result);
+            spill(slot, &calls[slot].name, &mut result, background);
             self.emit(Event::ToolExecutionEnd(result.clone()));
             results[slot] = Some(result);
         }
@@ -4027,7 +4043,8 @@ mod tests {
 
         #[tokio::test]
         async fn alternating_stop_considers_the_last_completed_result() {
-            for changed in [false, true] {
+            for (changed, spill) in [(false, false), (true, false), (false, true), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
                 let call = |index: usize| {
                     Ok(StreamEvent::ToolCall(ToolCall {
                         id: format!("probe_{index}"),
@@ -4044,6 +4061,7 @@ mod tests {
                     Ok(StreamEvent::Done),
                 ]);
                 let (mut agent, _) = agent("test", attempts);
+                agent.set_workspace_root(dir.path());
                 agent.set_policy(Policy::full_access());
                 agent.set_guardrails(GuardrailConfig {
                     same_tool_failure_halt_after: 3,
@@ -4056,9 +4074,14 @@ mod tests {
                         "probe a slot",
                         "{}",
                         Box::new(move |_, _| {
-                            let progress = runs.fetch_add(1, Ordering::Relaxed) == 8 && changed;
+                            let index = runs.fetch_add(1, Ordering::Relaxed);
                             Box::pin(async move {
-                                ToolResult::ok("probe", if progress { "new" } else { "same" })
+                                let mut output = String::new();
+                                if spill && index.is_multiple_of(2) {
+                                    output = "x".repeat(crate::tools::spill::DEFAULT_PREVIEW_BYTES);
+                                }
+                                output.push(if changed && index == 8 { 'b' } else { 'a' });
+                                ToolResult::ok("probe", output)
                             })
                         }),
                     )
