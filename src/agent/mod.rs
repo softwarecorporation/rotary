@@ -2053,6 +2053,8 @@ impl Agent {
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
         let mut alternating = AlternatingCalls::default();
         let mut alternating_batches = AlternatingCalls::default();
+        let mut recent_calls = std::collections::VecDeque::new();
+        let mut repeated_batches = 0;
         let mut timeout_changes = TimeoutChanges::default();
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
@@ -2569,6 +2571,8 @@ impl Agent {
                 }
                 // Two repeating batches can look like A,B,C,C rather than A,B,A,B.
                 let mut batch = (results.len() > 1).then(DefaultHasher::new);
+                let mut repeated = batch.is_some();
+                let mut warned = false;
                 for (index, (call, result)) in tool_calls.iter().zip(&results).enumerate() {
                     let decision = rails.observe(&call.name, &call.arguments, result.is_error);
                     let fingerprint = if !background.is_empty() {
@@ -2580,8 +2584,16 @@ impl Agent {
                     };
                     if let (Some(hash), Some(value)) = (&mut batch, fingerprint) {
                         hash.write_u64(value);
+                        // Shuffling previously seen calls defeats ordered batch matching.
+                        repeated &= recent_calls.contains(&value);
+                        if recent_calls.len() == 16 {
+                            recent_calls.pop_front();
+                        }
+                        recent_calls.push_back(value);
                     } else {
                         batch = None;
+                        recent_calls.clear();
+                        repeated = false;
                     }
                     let matches = alternating
                         .observe(fingerprint.filter(|_| rails.identical_call_count == 0));
@@ -2603,6 +2615,7 @@ impl Agent {
                         break;
                     }
                     if matches == 2 || batch_matches == 2 {
+                        warned = true;
                         let text = if batch_matches == 2 {
                             "The same two batches of tool calls are returning unchanged results. Try a different approach or stop."
                         } else {
@@ -2612,6 +2625,7 @@ impl Agent {
                         self.record_message(Message::user(text));
                     }
                     if rails.identical_call_count >= 1 {
+                        warned = true;
                         let action = recover_stuck_tool(
                             rails.identical_call_count.saturating_sub(1),
                             rails.config.same_tool_failure_halt_after,
@@ -2643,6 +2657,7 @@ impl Agent {
                     match decision {
                         GuardrailDecision::Proceed => {}
                         GuardrailDecision::Warn(reason) => {
+                            warned = true;
                             warn!("guardrail warning on '{}': {reason}", call.name);
                             self.emit(Event::GuardrailWarning {
                                 tool: call.name.clone(),
@@ -2658,6 +2673,12 @@ impl Agent {
                             break;
                         }
                     }
+                }
+                repeated_batches = if repeated { repeated_batches + 1 } else { 0 };
+                if repeated_batches == 3 && !warned && stopped.is_none() {
+                    let text = "Every call in the last three batches returned a result you already have. State what remains unverified, then run a different check or report the outcome.";
+                    self.emit_recovery(&RecoveryAction::Nudge(text.into()));
+                    self.record_message(Message::user(text));
                 }
             }
             if let Some((tool, reason)) = stopped {
@@ -4122,6 +4143,41 @@ mod tests {
                 2
             );
             assert_eq!(texts.last().unwrap(), "finished");
+        }
+
+        #[tokio::test]
+        async fn shuffled_batches_warn_once_unless_the_last_result_changes() {
+            for changed in [false, true] {
+                let mut attempts: Vec<Attempt> = [[0, 1], [2, 3], [0, 2], [1, 3], [2, 1], [3, 0]]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, slots)| {
+                        let call = |slot: usize| Ok(StreamEvent::ToolCall(ToolCall {
+                            id: format!("probe_{i}_{slot}"),
+                            name: "probe".into(),
+                            arguments: format!(r#"{{"slot":{slot}}}"#),
+                        }));
+                        vec![call(slots[0]), call(slots[1]), Ok(StreamEvent::Done)]
+                    })
+                    .collect();
+                attempts.push(vec![Ok(StreamEvent::Delta("finished".into())), Ok(StreamEvent::Done)]);
+                let (mut agent, _) = agent("test", attempts);
+                agent.set_policy(Policy::full_access());
+                agent.set_guardrails(GuardrailConfig { warnings_enabled: false, ..Default::default() });
+                let runs = AtomicUsize::new(0);
+                agent.tools.register(ToolDefinition::new_boxed(
+                    "probe", "probe", "{}", Box::new(move |_, _| {
+                        let index = runs.fetch_add(1, Ordering::Relaxed);
+                        Box::pin(async move {
+                            ToolResult::ok("probe", if changed && index == 9 { "new" } else { "same" })
+                        })
+                    }),
+                ).with_effect(ToolEffect::Process));
+                agent.prompt("go").await.unwrap();
+                let texts = message_texts(&agent);
+                assert_eq!(texts.iter().filter(|s| s.contains("last three batches")).count(), usize::from(!changed));
+                assert_eq!(texts.last().unwrap(), "finished");
+            }
         }
 
         #[tokio::test]
