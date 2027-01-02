@@ -37,8 +37,9 @@ use crate::compaction::{
 };
 use crate::cost::{PricingRegistry, SessionCost, TokenUsage};
 use crate::guardrails::{
-    check_empty_turn, recover_empty_turn, recover_stuck_tool, schedule_tool_calls, GuardrailConfig,
-    GuardrailDecision, RecoveryAction, SelfHealingRetry, ToolGuardrails,
+    check_empty_turn, recover_empty_turn, recover_stuck_tool, schedule_tool_calls,
+    AlternatingCalls, GuardrailConfig, GuardrailDecision, RecoveryAction, SelfHealingRetry,
+    TimeoutChanges, ToolGuardrails,
 };
 use crate::hooks::HookRegistry;
 use crate::mode::{self, Profile, Scope};
@@ -55,6 +56,7 @@ use moka::future::Cache;
 use parking_lot::RwLock;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 #[cfg(feature = "providers")]
@@ -406,6 +408,7 @@ struct BackgroundQueue {
     calls: Vec<BackgroundCall>,
     // Key by result slot, not provider IDs (which may repeat).
     inline_reads: std::collections::HashMap<usize, Arc<reads::ReadTracker>>,
+    spill_fingerprints: std::collections::HashMap<usize, u64>,
 }
 
 type BackgroundResult = (ToolCall, ToolResult, Option<Arc<reads::ReadTracker>>);
@@ -2048,7 +2051,11 @@ impl Agent {
         // and a fresh attempt budget so a healed turn does not exhaust the
         // allowance for later ones.
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
-        let mut alternating = crate::guardrails::AlternatingCalls::default();
+        let mut alternating = AlternatingCalls::default();
+        let mut alternating_batches = AlternatingCalls::default();
+        let mut recent_calls = std::collections::VecDeque::new();
+        let mut repeated_batches = 0;
+        let mut timeout_changes = TimeoutChanges::default();
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
         let mut gate_failed = false;
@@ -2557,32 +2564,68 @@ impl Agent {
             // by then the model has demonstrated it will not.
             let mut stopped: Option<(String, String)> = None;
             if let Some(rails) = guardrails.as_mut() {
+                if timeout_changes.observe(&tool_calls, &results, background.is_empty()) {
+                    let text = "The command finished twice with the same output. Changing the timeout alone won't help. Inspect the exit status and stderr or try another check.";
+                    self.emit_recovery(&RecoveryAction::Nudge(text.into()));
+                    self.record_message(Message::user(text));
+                }
+                // Two repeating batches can look like A,B,C,C rather than A,B,A,B.
+                let mut batch = (results.len() > 1).then(DefaultHasher::new);
+                let mut repeated = batch.is_some();
+                let mut warned = false;
                 for (index, (call, result)) in tool_calls.iter().zip(&results).enumerate() {
                     let decision = rails.observe(&call.name, &call.arguments, result.is_error);
-                    let matches = if rails.identical_call_count == 0
-                        && background.is_empty()
-                        && result.spill.is_none()
-                    {
-                        alternating.observe(&call.name, &call.arguments, result)
+                    let fingerprint = if !background.is_empty() {
+                        None
+                    } else if result.spill.is_some() {
+                        background.spill_fingerprints.remove(&index)
                     } else {
-                        alternating = Default::default();
+                        Some(AlternatingCalls::fingerprint(&call.name, &call.arguments, result))
+                    };
+                    if let (Some(hash), Some(value)) = (&mut batch, fingerprint) {
+                        hash.write_u64(value);
+                        // Shuffling previously seen calls defeats ordered batch matching.
+                        repeated &= recent_calls.contains(&value);
+                        if recent_calls.len() == 16 {
+                            recent_calls.pop_front();
+                        }
+                        recent_calls.push_back(value);
+                    } else {
+                        batch = None;
+                        recent_calls.clear();
+                        repeated = false;
+                    }
+                    let matches = alternating
+                        .observe(fingerprint.filter(|_| rails.identical_call_count == 0));
+                    // Later results in this batch have already run and may show progress.
+                    let last = index + 1 == results.len();
+                    let batch_matches = if last {
+                        alternating_batches.observe(batch.as_ref().map(Hasher::finish))
+                    } else {
                         0
                     };
-                    // Later results in this batch have already run and may show progress.
-                    if matches == 2 {
-                        let text = "The same two tool calls are returning unchanged results. Try a different approach or stop.";
-                        self.emit_recovery(&RecoveryAction::Nudge(text.into()));
-                        self.record_message(Message::user(text));
-                    } else if index + 1 == results.len()
-                        && matches / 2 >= rails.config.same_tool_failure_halt_after.max(2)
-                    {
-                        stopped = Some((
-                            call.name.clone(),
-                            "Two tool calls kept repeating with unchanged results.".into(),
-                        ));
+                    let limit = rails.config.same_tool_failure_halt_after.max(2);
+                    if last && matches.max(batch_matches) / 2 >= limit {
+                        let reason = if batch_matches / 2 >= limit {
+                            "Two tool batches kept repeating with unchanged results."
+                        } else {
+                            "Two tool calls kept repeating with unchanged results."
+                        };
+                        stopped = Some((call.name.clone(), reason.into()));
                         break;
                     }
+                    if matches == 2 || batch_matches == 2 {
+                        warned = true;
+                        let text = if batch_matches == 2 {
+                            "The same two batches of tool calls are returning unchanged results. Try a different approach or stop."
+                        } else {
+                            "The same two tool calls returned unchanged results. Before calling another tool, briefly state what you learned and which part of the request remains. Then take a different step."
+                        };
+                        self.emit_recovery(&RecoveryAction::Nudge(text.into()));
+                        self.record_message(Message::user(text));
+                    }
                     if rails.identical_call_count >= 1 {
+                        warned = true;
                         let action = recover_stuck_tool(
                             rails.identical_call_count.saturating_sub(1),
                             rails.config.same_tool_failure_halt_after,
@@ -2614,6 +2657,7 @@ impl Agent {
                     match decision {
                         GuardrailDecision::Proceed => {}
                         GuardrailDecision::Warn(reason) => {
+                            warned = true;
                             warn!("guardrail warning on '{}': {reason}", call.name);
                             self.emit(Event::GuardrailWarning {
                                 tool: call.name.clone(),
@@ -2629,6 +2673,12 @@ impl Agent {
                             break;
                         }
                     }
+                }
+                repeated_batches = if repeated { repeated_batches + 1 } else { 0 };
+                if repeated_batches == 3 && !warned && stopped.is_none() {
+                    let text = "Every call in the last three batches returned a result you already have. State what remains unverified, then run a different check or report the outcome.";
+                    self.emit_recovery(&RecoveryAction::Nudge(text.into()));
+                    self.record_message(Message::user(text));
                 }
             }
             if let Some((tool, reason)) = stopped {
@@ -2771,6 +2821,17 @@ impl Agent {
             .collect();
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
         let mut edits = feedback::Edits::default();
+        background.spill_fingerprints.clear();
+        let spill = |slot: usize, tool: &str, result: &mut ToolResult, queue: &mut BackgroundQueue| {
+            // A preview hides tail changes and includes a fresh locator on every call.
+            if !in_pipeline && self.guardrails.is_some() && result.spill.is_none()
+                && result.content.len() > crate::tools::spill::DEFAULT_PREVIEW_BYTES
+            {
+                let call = &calls[slot];
+                queue.spill_fingerprints.insert(slot, AlternatingCalls::fingerprint(&call.name, &call.arguments, result));
+            }
+            self.spill_tool_result(ctx, tool, result);
+        };
 
         for batch in batches {
             if ctx.cancellation.is_canceled() {
@@ -2964,7 +3025,7 @@ impl Agent {
                 match outcome {
                     Some(Some((call, result))) => {
                         let mut result = result;
-                        self.spill_tool_result(ctx, &call.name, &mut result);
+                        spill(task.idx, &call.name, &mut result, background);
                         if result.requires_approval() {
                             self.emit(Event::ApprovalRequired(
                                 crate::permissions::ApprovalRequest::from_call(
@@ -3007,7 +3068,7 @@ impl Agent {
 
         // Hosts persist ToolExecutionEnd. Only emit it once the slot is final.
         for (slot, mut result) in background.reclaim_open() {
-            self.spill_tool_result(ctx, &calls[slot].name, &mut result);
+            spill(slot, &calls[slot].name, &mut result, background);
             self.emit(Event::ToolExecutionEnd(result.clone()));
             results[slot] = Some(result);
         }
@@ -4026,24 +4087,130 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn alternating_stop_considers_the_last_completed_result() {
+        async fn changing_only_the_timeout_warns_after_unchanged_completed_commands() {
+            let mut attempts: Vec<Attempt> = [30, 60, 120, 300, 600]
+                .into_iter()
+                .map(|timeout| {
+                    vec![
+                        Ok(StreamEvent::ToolCall(ToolCall {
+                            id: format!("bash_{timeout}"),
+                            name: "bash".into(),
+                            arguments: format!(r#"{{"command":"echo probe","timeout":{timeout}}}"#),
+                        })),
+                        Ok(StreamEvent::Done),
+                    ]
+                })
+                .collect();
+            attempts.push(vec![
+                Ok(StreamEvent::Delta("finished".into())),
+                Ok(StreamEvent::Done),
+            ]);
+            let (mut agent, _) = agent("test", attempts);
+            agent.set_policy(Policy::full_access());
+            agent.set_guardrails(GuardrailConfig {
+                warnings_enabled: false,
+                ..Default::default()
+            });
+            agent.tools.register(ToolDefinition::new_boxed(
+                "bash",
+                "probe",
+                "{}",
+                Box::new(|_, args| {
+                    Box::pin(async move {
+                        match serde_json::from_str::<serde_json::Value>(&args).unwrap()["timeout"]
+                            .as_u64()
+                        {
+                            Some(30) => ToolResult::err("bash", "timed out"),
+                            Some(60) => ToolResult::ok("bash", "first"),
+                            _ => ToolResult::ok("bash", "same"),
+                        }
+                    })
+                }),
+            ));
+            agent.prompt("go").await.unwrap();
+            let texts = message_texts(&agent);
+            let warnings: Vec<_> = texts
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| text.contains("timeout alone"))
+                .collect();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(
+                texts[..warnings[0].0]
+                    .iter()
+                    .filter(|s| *s == "same")
+                    .count(),
+                2
+            );
+            assert_eq!(texts.last().unwrap(), "finished");
+        }
+
+        #[tokio::test]
+        async fn shuffled_batches_warn_once_unless_the_last_result_changes() {
             for changed in [false, true] {
+                let mut attempts: Vec<Attempt> = [[0, 1], [2, 3], [0, 2], [1, 3], [2, 1], [3, 0]]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, slots)| {
+                        let call = |slot: usize| Ok(StreamEvent::ToolCall(ToolCall {
+                            id: format!("probe_{i}_{slot}"),
+                            name: "probe".into(),
+                            arguments: format!(r#"{{"slot":{slot}}}"#),
+                        }));
+                        vec![call(slots[0]), call(slots[1]), Ok(StreamEvent::Done)]
+                    })
+                    .collect();
+                attempts.push(vec![Ok(StreamEvent::Delta("finished".into())), Ok(StreamEvent::Done)]);
+                let (mut agent, _) = agent("test", attempts);
+                agent.set_policy(Policy::full_access());
+                agent.set_guardrails(GuardrailConfig { warnings_enabled: false, ..Default::default() });
+                let runs = AtomicUsize::new(0);
+                agent.tools.register(ToolDefinition::new_boxed(
+                    "probe", "probe", "{}", Box::new(move |_, _| {
+                        let index = runs.fetch_add(1, Ordering::Relaxed);
+                        Box::pin(async move {
+                            ToolResult::ok("probe", if changed && index == 9 { "new" } else { "same" })
+                        })
+                    }),
+                ).with_effect(ToolEffect::Process));
+                agent.prompt("go").await.unwrap();
+                let texts = message_texts(&agent);
+                assert_eq!(texts.iter().filter(|s| s.contains("last three batches")).count(), usize::from(!changed));
+                assert_eq!(texts.last().unwrap(), "finished");
+            }
+        }
+
+        #[tokio::test]
+        async fn alternating_stop_considers_the_last_completed_result() {
+            for (changed, spill, batches) in [false, true].into_iter().flat_map(|changed| {
+                [(changed, false, false), (changed, true, false), (changed, true, true)]
+            }) {
+                let dir = tempfile::tempdir().unwrap();
                 let call = |index: usize| {
+                    let slot = if batches { [0, 1, 2, 2][index % 4] } else { index % 2 };
                     Ok(StreamEvent::ToolCall(ToolCall {
                         id: format!("probe_{index}"),
                         name: "probe".into(),
-                        arguments: format!(r#"{{"slot":{}}}"#, index % 2),
+                        arguments: format!(r#"{{"slot":{slot}}}"#),
                     }))
                 };
-                let mut attempts: Vec<Attempt> = (0..7)
-                    .map(|i| vec![call(i), Ok(StreamEvent::Done)])
-                    .collect();
-                attempts.push(vec![call(7), call(8), Ok(StreamEvent::Done)]);
+                let mut attempts: Vec<Attempt> = if batches {
+                    (0..16).step_by(2)
+                        .map(|i| vec![call(i), call(i + 1), Ok(StreamEvent::Done)])
+                        .collect()
+                } else {
+                    let mut turns: Vec<_> = (0..7)
+                        .map(|i| vec![call(i), Ok(StreamEvent::Done)])
+                        .collect();
+                    turns.push(vec![call(7), call(8), Ok(StreamEvent::Done)]);
+                    turns
+                };
                 attempts.push(vec![
                     Ok(StreamEvent::Delta("finished".into())),
                     Ok(StreamEvent::Done),
                 ]);
                 let (mut agent, _) = agent("test", attempts);
+                agent.set_workspace_root(dir.path());
                 agent.set_policy(Policy::full_access());
                 agent.set_guardrails(GuardrailConfig {
                     same_tool_failure_halt_after: 3,
@@ -4056,9 +4223,15 @@ mod tests {
                         "probe a slot",
                         "{}",
                         Box::new(move |_, _| {
-                            let progress = runs.fetch_add(1, Ordering::Relaxed) == 8 && changed;
+                            let index = runs.fetch_add(1, Ordering::Relaxed);
                             Box::pin(async move {
-                                ToolResult::ok("probe", if progress { "new" } else { "same" })
+                                let mut output = String::new();
+                                let last = if batches { 15 } else { 8 };
+                                if spill && (batches || index.is_multiple_of(2)) {
+                                    output = "x".repeat(crate::tools::spill::DEFAULT_PREVIEW_BYTES);
+                                }
+                                output.push(if changed && index == last { 'b' } else { 'a' });
+                                ToolResult::ok("probe", output)
                             })
                         }),
                     )
