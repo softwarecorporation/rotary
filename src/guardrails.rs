@@ -192,8 +192,11 @@ impl AlternatingCalls {
         hash.finish()
     }
 
-    pub(crate) fn observe(&mut self, fingerprint: u64) -> usize {
-        let current = Some(fingerprint);
+    pub(crate) fn observe(&mut self, current: Option<u64>) -> usize {
+        if current.is_none() {
+            *self = Self::default();
+            return 0;
+        }
         let [older, last] = self.previous;
         self.previous = [last, current];
         if current != older || current == last {
@@ -488,8 +491,8 @@ mod tests {
         for revision in 0..8 {
             let status = ToolResult::ok("status", "ready");
             let output = ToolResult::ok("read", revision.to_string());
-            assert!(calls.observe(AlternatingCalls::fingerprint("bash", "status", &status)) < 2);
-            assert_eq!(calls.observe(AlternatingCalls::fingerprint("read", "log", &output)), 0);
+            assert!(calls.observe(Some(AlternatingCalls::fingerprint("bash", "status", &status))) < 2);
+            assert_eq!(calls.observe(Some(AlternatingCalls::fingerprint("read", "log", &output))), 0);
         }
     }
 

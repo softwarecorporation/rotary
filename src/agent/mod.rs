@@ -55,6 +55,7 @@ use moka::future::Cache;
 use parking_lot::RwLock;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 #[cfg(feature = "providers")]
@@ -2050,6 +2051,7 @@ impl Agent {
         // allowance for later ones.
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
         let mut alternating = AlternatingCalls::default();
+        let mut alternating_batches = AlternatingCalls::default();
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
         let mut gate_failed = false;
@@ -2558,34 +2560,49 @@ impl Agent {
             // by then the model has demonstrated it will not.
             let mut stopped: Option<(String, String)> = None;
             if let Some(rails) = guardrails.as_mut() {
+                // Two repeating batches can look like A,B,C,C rather than A,B,A,B.
+                let mut batch = (results.len() > 1).then(DefaultHasher::new);
                 for (index, (call, result)) in tool_calls.iter().zip(&results).enumerate() {
                     let decision = rails.observe(&call.name, &call.arguments, result.is_error);
-                    let fingerprint = if rails.identical_call_count != 0 || !background.is_empty() {
+                    let fingerprint = if !background.is_empty() {
                         None
                     } else if result.spill.is_some() {
                         background.spill_fingerprints.remove(&index)
                     } else {
                         Some(AlternatingCalls::fingerprint(&call.name, &call.arguments, result))
                     };
-                    let matches = if let Some(fingerprint) = fingerprint {
-                        alternating.observe(fingerprint)
+                    if let (Some(hash), Some(value)) = (&mut batch, fingerprint) {
+                        hash.write_u64(value);
                     } else {
-                        alternating = Default::default();
+                        batch = None;
+                    }
+                    let matches = alternating
+                        .observe(fingerprint.filter(|_| rails.identical_call_count == 0));
+                    // Later results in this batch have already run and may show progress.
+                    let last = index + 1 == results.len();
+                    let batch_matches = if last {
+                        alternating_batches.observe(batch.as_ref().map(Hasher::finish))
+                    } else {
                         0
                     };
-                    // Later results in this batch have already run and may show progress.
-                    if matches == 2 {
-                        let text = "The same two tool calls are returning unchanged results. Try a different approach or stop.";
+                    let limit = rails.config.same_tool_failure_halt_after.max(2);
+                    if last && matches.max(batch_matches) / 2 >= limit {
+                        let reason = if batch_matches / 2 >= limit {
+                            "Two tool batches kept repeating with unchanged results."
+                        } else {
+                            "Two tool calls kept repeating with unchanged results."
+                        };
+                        stopped = Some((call.name.clone(), reason.into()));
+                        break;
+                    }
+                    if matches == 2 || batch_matches == 2 {
+                        let text = if batch_matches == 2 {
+                            "The same two batches of tool calls are returning unchanged results. Try a different approach or stop."
+                        } else {
+                            "The same two tool calls are returning unchanged results. Try a different approach or stop."
+                        };
                         self.emit_recovery(&RecoveryAction::Nudge(text.into()));
                         self.record_message(Message::user(text));
-                    } else if index + 1 == results.len()
-                        && matches / 2 >= rails.config.same_tool_failure_halt_after.max(2)
-                    {
-                        stopped = Some((
-                            call.name.clone(),
-                            "Two tool calls kept repeating with unchanged results.".into(),
-                        ));
-                        break;
                     }
                     if rails.identical_call_count >= 1 {
                         let action = recover_stuck_tool(
@@ -4043,19 +4060,29 @@ mod tests {
 
         #[tokio::test]
         async fn alternating_stop_considers_the_last_completed_result() {
-            for (changed, spill) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (changed, spill, batches) in [false, true].into_iter().flat_map(|changed| {
+                [(changed, false, false), (changed, true, false), (changed, true, true)]
+            }) {
                 let dir = tempfile::tempdir().unwrap();
                 let call = |index: usize| {
+                    let slot = if batches { [0, 1, 2, 2][index % 4] } else { index % 2 };
                     Ok(StreamEvent::ToolCall(ToolCall {
                         id: format!("probe_{index}"),
                         name: "probe".into(),
-                        arguments: format!(r#"{{"slot":{}}}"#, index % 2),
+                        arguments: format!(r#"{{"slot":{slot}}}"#),
                     }))
                 };
-                let mut attempts: Vec<Attempt> = (0..7)
-                    .map(|i| vec![call(i), Ok(StreamEvent::Done)])
-                    .collect();
-                attempts.push(vec![call(7), call(8), Ok(StreamEvent::Done)]);
+                let mut attempts: Vec<Attempt> = if batches {
+                    (0..16).step_by(2)
+                        .map(|i| vec![call(i), call(i + 1), Ok(StreamEvent::Done)])
+                        .collect()
+                } else {
+                    let mut turns: Vec<_> = (0..7)
+                        .map(|i| vec![call(i), Ok(StreamEvent::Done)])
+                        .collect();
+                    turns.push(vec![call(7), call(8), Ok(StreamEvent::Done)]);
+                    turns
+                };
                 attempts.push(vec![
                     Ok(StreamEvent::Delta("finished".into())),
                     Ok(StreamEvent::Done),
@@ -4077,10 +4104,11 @@ mod tests {
                             let index = runs.fetch_add(1, Ordering::Relaxed);
                             Box::pin(async move {
                                 let mut output = String::new();
-                                if spill && index.is_multiple_of(2) {
+                                let last = if batches { 15 } else { 8 };
+                                if spill && (batches || index.is_multiple_of(2)) {
                                     output = "x".repeat(crate::tools::spill::DEFAULT_PREVIEW_BYTES);
                                 }
-                                output.push(if changed && index == 8 { 'b' } else { 'a' });
+                                output.push(if changed && index == last { 'b' } else { 'a' });
                                 ToolResult::ok("probe", output)
                             })
                         }),
