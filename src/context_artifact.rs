@@ -6,7 +6,7 @@ use crate::tools::spill::char_boundary_at;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -79,11 +79,11 @@ impl ContextArtifactStore {
         Ok((session.id.clone(), artifact))
     }
 
-    fn read(
+    fn open(
         &self,
         reference: &str,
         ctx: &ToolContext,
-    ) -> Result<(ContextArtifact, String), String> {
+    ) -> Result<(ContextArtifact, fs::File), String> {
         let (session_id, artifact) = self.artifact_for(reference)?;
         let dir = self.artifact_dir(&session_id)?;
         self.ensure_dir_within_workspace(&dir)?;
@@ -102,11 +102,8 @@ impl ContextArtifactStore {
                 .validate_path(&path, false)
                 .map_err(|_| "artifact payload unavailable")?;
         }
-        let mut content = String::new();
-        fs::File::open(&path)
-            .and_then(|mut file| file.read_to_string(&mut content))
-            .map_err(|_| "artifact payload unavailable")?;
-        Ok((artifact, content))
+        let file = fs::File::open(&path).map_err(|_| "artifact payload unavailable")?;
+        Ok((artifact, file))
     }
 
     fn artifact_dir(&self, session_id: &str) -> Result<PathBuf, String> {
@@ -191,7 +188,37 @@ fn retrieve(
         ));
     }
     let query = args.query.filter(|query| !query.is_empty());
-    let (artifact, content) = store.read(&args.reference, ctx)?;
+    let (artifact, file) = store.open(&args.reference, ctx)?;
+    let mut reader = BufReader::new(file.take(MAX_ARTIFACT_SCAN_BYTES));
+    for _ in 1..start_line {
+        if reader
+            .skip_until(b'\n')
+            .map_err(|_| "artifact payload unavailable")?
+            == 0
+        {
+            break;
+        }
+    }
+    // Line numbers more than offset CRLF normalization. One extra UTF-8
+    // character guarantees a full page even if the read splits a code point.
+    let limit = if query.is_some() {
+        MAX_ARTIFACT_SCAN_BYTES as usize
+    } else {
+        max_bytes + 4
+    };
+    let mut bytes = Vec::with_capacity(limit.min(artifact.bytes));
+    reader
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "artifact payload unavailable")?;
+    let content = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() && bytes.len() == limit && query.is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()])
+                .map_err(|_| "artifact payload unavailable")?
+        }
+        Err(_) => return Err("artifact payload unavailable".into()),
+    };
     let mut output = String::new();
     append_bounded(
         &mut output,
@@ -206,11 +233,7 @@ fn retrieve(
     );
     let mut matched = false;
     let mut continuation = None;
-    for (index, line) in content.lines().take(end_line).enumerate() {
-        let line_number = index + 1;
-        if line_number < start_line {
-            continue;
-        }
+    for (line_number, line) in (start_line..=end_line).zip(content.lines()) {
         if query.as_ref().is_some_and(|query| !line.contains(query)) {
             continue;
         }
@@ -328,7 +351,10 @@ mod tests {
         let artifact = store
             .store(
                 ContextArtifactKind::Spill,
-                "one\ntwo needle\nthree\nfour needle\n",
+                &format!(
+                    "one\r\ntwo needle\r\n{}\r\nfour needle\r\nfive needle\n",
+                    "三".repeat(300)
+                ),
             )
             .unwrap();
         let output = retrieve(
@@ -346,6 +372,8 @@ mod tests {
         assert!(output.contains("2: two needle"));
         assert!(output.contains("4: four needle"));
         assert!(!output.contains("1: one"));
+        assert!(!output.contains("five"));
+        assert!(!output.contains('\r'));
         assert!(output.len() <= 256);
     }
 
