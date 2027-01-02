@@ -37,8 +37,9 @@ use crate::compaction::{
 };
 use crate::cost::{PricingRegistry, SessionCost, TokenUsage};
 use crate::guardrails::{
-    check_empty_turn, recover_empty_turn, recover_stuck_tool, schedule_tool_calls, GuardrailConfig,
-    AlternatingCalls, GuardrailDecision, RecoveryAction, SelfHealingRetry, ToolGuardrails,
+    check_empty_turn, recover_empty_turn, recover_stuck_tool, schedule_tool_calls,
+    AlternatingCalls, GuardrailConfig, GuardrailDecision, RecoveryAction, SelfHealingRetry,
+    TimeoutChanges, ToolGuardrails,
 };
 use crate::hooks::HookRegistry;
 use crate::mode::{self, Profile, Scope};
@@ -2052,6 +2053,7 @@ impl Agent {
         let mut guardrails = self.guardrails.clone().map(ToolGuardrails::new);
         let mut alternating = AlternatingCalls::default();
         let mut alternating_batches = AlternatingCalls::default();
+        let mut timeout_changes = TimeoutChanges::default();
         let mut self_healing = self.self_healing.clone();
         let mut plan_approved = false;
         let mut gate_failed = false;
@@ -2560,6 +2562,11 @@ impl Agent {
             // by then the model has demonstrated it will not.
             let mut stopped: Option<(String, String)> = None;
             if let Some(rails) = guardrails.as_mut() {
+                if timeout_changes.observe(&tool_calls, &results, background.is_empty()) {
+                    let text = "The command finished twice with the same output. Changing the timeout alone won't help. Inspect the exit status and stderr or try another check.";
+                    self.emit_recovery(&RecoveryAction::Nudge(text.into()));
+                    self.record_message(Message::user(text));
+                }
                 // Two repeating batches can look like A,B,C,C rather than A,B,A,B.
                 let mut batch = (results.len() > 1).then(DefaultHasher::new);
                 for (index, (call, result)) in tool_calls.iter().zip(&results).enumerate() {
@@ -4056,6 +4063,65 @@ mod tests {
                 usage(input_tokens),
                 Err(ProviderError::Http("reset".into())),
             ]
+        }
+
+        #[tokio::test]
+        async fn changing_only_the_timeout_warns_after_unchanged_completed_commands() {
+            let mut attempts: Vec<Attempt> = [30, 60, 120, 300, 600]
+                .into_iter()
+                .map(|timeout| {
+                    vec![
+                        Ok(StreamEvent::ToolCall(ToolCall {
+                            id: format!("bash_{timeout}"),
+                            name: "bash".into(),
+                            arguments: format!(r#"{{"command":"echo probe","timeout":{timeout}}}"#),
+                        })),
+                        Ok(StreamEvent::Done),
+                    ]
+                })
+                .collect();
+            attempts.push(vec![
+                Ok(StreamEvent::Delta("finished".into())),
+                Ok(StreamEvent::Done),
+            ]);
+            let (mut agent, _) = agent("test", attempts);
+            agent.set_policy(Policy::full_access());
+            agent.set_guardrails(GuardrailConfig {
+                warnings_enabled: false,
+                ..Default::default()
+            });
+            agent.tools.register(ToolDefinition::new_boxed(
+                "bash",
+                "probe",
+                "{}",
+                Box::new(|_, args| {
+                    Box::pin(async move {
+                        match serde_json::from_str::<serde_json::Value>(&args).unwrap()["timeout"]
+                            .as_u64()
+                        {
+                            Some(30) => ToolResult::err("bash", "timed out"),
+                            Some(60) => ToolResult::ok("bash", "first"),
+                            _ => ToolResult::ok("bash", "same"),
+                        }
+                    })
+                }),
+            ));
+            agent.prompt("go").await.unwrap();
+            let texts = message_texts(&agent);
+            let warnings: Vec<_> = texts
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| text.contains("timeout alone"))
+                .collect();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(
+                texts[..warnings[0].0]
+                    .iter()
+                    .filter(|s| *s == "same")
+                    .count(),
+                2
+            );
+            assert_eq!(texts.last().unwrap(), "finished");
         }
 
         #[tokio::test]

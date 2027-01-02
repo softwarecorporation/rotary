@@ -1,7 +1,7 @@
 //! Guardrails: empty-turn detection, repeated tool failure, loop hygiene,
 //! bounded tool recursion, abort signaling, and tool effect batching.
 
-use crate::agent::{ToolEffect, ToolResult};
+use crate::agent::{ToolCall, ToolEffect, ToolResult};
 use std::collections::HashMap;
 use std::fmt;
 #[cfg(feature = "ipc")]
@@ -176,6 +176,45 @@ fn hash_args(args: &str) -> String {
     let mut hasher = DefaultHasher::new();
     args.hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// Warn once per turn without changing the hard-stop identity of a retry.
+#[derive(Default)]
+pub(crate) struct TimeoutChanges {
+    previous: Option<(u64, u64)>,
+    warned: bool,
+}
+
+impl TimeoutChanges {
+    pub(crate) fn observe(
+        &mut self,
+        calls: &[ToolCall],
+        results: &[ToolResult],
+        idle: bool,
+    ) -> bool {
+        if self.warned {
+            return false;
+        }
+        let previous = self.previous.take();
+        let ([call], [result]) = (calls, results) else {
+            return false;
+        };
+        if !idle || call.name != "bash" || result.is_error || result.spill.is_some() {
+            return false;
+        }
+        let Ok(serde_json::Value::Object(mut args)) = serde_json::from_str(&call.arguments) else {
+            return false;
+        };
+        let Some(timeout) = args.remove("timeout").and_then(|v| v.as_u64()) else {
+            return false;
+        };
+        let mut hash = DefaultHasher::new();
+        (args, &result.content).hash(&mut hash);
+        let key = hash.finish();
+        self.previous = Some((key, timeout));
+        self.warned = previous.is_some_and(|(last, before)| last == key && before != timeout);
+        self.warned
+    }
 }
 
 /// Track A-B-A-B without retaining tool output. A changed result is progress.
