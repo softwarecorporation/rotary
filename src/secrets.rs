@@ -437,13 +437,19 @@ fn looks_like_env_secret_name(text: &str, start: usize, name: &str) -> bool {
     if name.len() < 6 || !name.contains('_') {
         return false;
     }
-    // Keep snake_case method calls and declarations usable for exact edits.
+    // Keep snake_case methods, declarations and inline `name()` or `name(arg)` examples usable.
     // This only classifies the identifier; arguments still go through every detector.
-    if text[start + name.len()..].starts_with('(')
+    let before = &text[..start];
+    let after = &text[start + name.len()..];
+    if after.starts_with('(')
         && !name.bytes().any(|b| b.is_ascii_uppercase())
-        && [".", "::", "def ", "fn ", "func ", "function "]
-            .iter()
-            .any(|prefix| text[..start].ends_with(prefix))
+        && ((before.ends_with('`')
+            && after[1..]
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .starts_with(")`"))
+            || [".", "::", "def ", "fn ", "func ", "function "]
+                .iter()
+                .any(|prefix| before.ends_with(prefix)))
     {
         return false;
     }
@@ -718,8 +724,22 @@ mod tests {
         let r = Redactor::new();
         let code = "def visible_keys(self):\n    return self.owned_keys()\nfn count_tokens() {}";
         assert_eq!(r.redact(code), code);
+        let prose =
+            "Expose `visible_keys()` and compare `visible_keys(before)` with `visible_keys(d)`.";
+        assert_eq!(r.redact(prose), prose);
+        assert_eq!(
+            r.redact("`visible_keys(API_KEY)`"),
+            "`visible_keys([REDACTED:env-secret])`"
+        );
         for text in [
             "API_KEY",
+            "`API_KEY()`",
+            "`API_KEY(d)`",
+            "`api_key(d)",
+            "`api_key(value=example)`",
+            "`api_key`",
+            "`api_key=value`",
+            "`api_key()",
             "api_key=value",
             "env.api_key",
             "getenv('api_key')",
