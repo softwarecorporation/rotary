@@ -165,7 +165,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "hashline_edit",
-            "Edit lines using the latest hashline read's path and tag. Use `PUT 2: replacement` for one line, `PUT 2-4: replacement` for a range, or `CUT 2-4` to delete. Sequential operations use the current buffer. Reread after edits. Unseen lines and no-ops are rejected.",
+            "Call read with hashline=true first. Only lines shown by the latest tagged read of this file are editable, even if the tag is unchanged. Copy the path and TAG from [path#TAG], never from grep. Replace one line with `PUT 2: text`, delete with `CUT 2-4`. For multiline text leave the header alone on its line: `PUT 2-4:\nfirst\nsecond`. Operations use current line numbers. Reread after edits. No-ops are rejected.",
             r#"{"type":"object","properties":{"path":{"type":"string"},"tag":{"type":"string"},"script":{"type":"string"},"family":{"type":"string"}},"required":["path","tag","script"]}"#,
             fs::exec_hashline_edit,
             ToolEffect::Write,
@@ -1175,6 +1175,16 @@ mod tests {
             r#"{"path":"a.txt","content":"alpha\nbeta\n"}"#.to_string(),
         )
         .await;
+        let stale = fs::exec_hashline_edit(
+            ctx.clone(),
+            r#"{"path":"a.txt","tag":"grep1","script":"PUT 1: ALPHA"}"#.to_string(),
+        )
+        .await;
+        assert!(
+            stale.is_error && stale.content.contains("read"),
+            "{}",
+            stale.content
+        );
         let read = fs::exec_read(
             ctx.clone(),
             r#"{"path":"a.txt","hashline":true}"#.to_string(),
@@ -1190,11 +1200,27 @@ mod tests {
             .split(']')
             .next()
             .unwrap();
-        let args = format!(r#"{{"path":"a.txt","tag":"{tag}","script":"PUT 1: ALPHA\n"}}"#);
+        let invalid =
+            format!(r#"{{"path":"a.txt","tag":"{tag}","script":"PUT 1: ALPHA\n  more"}}"#);
+        let error = fs::exec_hashline_edit(ctx.clone(), invalid).await;
+        assert!(
+            error.is_error && error.content.contains("PUT"),
+            "{}",
+            error.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("a.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+        let args = format!(r#"{{"path":"a.txt","tag":"{tag}","script":"PUT 1:\nALPHA\n  more"}}"#);
         let edit = fs::exec_hashline_edit(ctx.clone(), args).await;
         assert!(!edit.is_error, "{}", edit.content);
         let again = fs::exec_read(ctx, r#"{"path":"a.txt"}"#.to_string()).await;
         assert!(again.content.contains("ALPHA"), "{}", again.content);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("a.txt")).unwrap(),
+            "ALPHA\n  more\nbeta\n"
+        );
     }
 
     #[tokio::test]
@@ -1223,10 +1249,27 @@ mod tests {
             .split(']')
             .next()
             .unwrap();
-        let args = format!(r#"{{"path":"big.txt","tag":"{tag}","script":"PUT 10: nope\n"}}"#);
-        let edit = fs::exec_hashline_edit(ctx, args).await;
+        let args = format!(r#"{{"path":"big.txt","tag":"{tag}","script":"PUT 10: changed\n"}}"#);
+        let edit = fs::exec_hashline_edit(ctx.clone(), args.clone()).await;
         assert!(edit.is_error, "{}", edit.content);
         assert!(edit.content.contains("elided"), "{}", edit.content);
+        assert!(edit.content.contains("offset=9"), "{}", edit.content);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("big.txt")).unwrap(),
+            content
+        );
+        let page = fs::exec_read(
+            ctx.clone(),
+            r#"{"path":"big.txt","hashline":true,"offset":9,"limit":6,"force":true}"#.to_string(),
+        )
+        .await;
+        assert!(page.content.contains("10:L10"), "{}", page.content);
+        let edit = fs::exec_hashline_edit(ctx, args).await;
+        assert!(!edit.is_error, "{}", edit.content);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("big.txt")).unwrap(),
+            content.replace("L10", "changed")
+        );
     }
 
     struct CompleteSubtaskFixture {
