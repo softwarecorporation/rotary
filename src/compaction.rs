@@ -176,24 +176,38 @@ pub struct RavenArchive {
 }
 
 impl RavenArchive {
-    pub fn from_turns(turns: &[Message]) -> Self {
-        let lines = turns
+    fn encode(turns: &[Message]) -> impl Iterator<Item = String> + '_ {
+        turns
             .iter()
             .map(|m| serde_json::to_string(m).unwrap_or_else(|_| "{}".to_string()))
-            .collect();
-        Self { lines }
     }
 
-    pub fn to_jsonl(&self) -> String {
+    pub fn from_turns(turns: &[Message]) -> Self {
+        Self { lines: Self::encode(turns).collect() }
+    }
+
+    fn join(lines: impl Iterator<Item = impl AsRef<str>>) -> String {
         let mut out = String::new();
-        for line in &self.lines {
-            out.push_str(line);
+        for line in lines {
+            out.push_str(line.as_ref());
             out.push('\n');
         }
         out
     }
 
+    pub fn to_jsonl(&self) -> String {
+        Self::join(self.lines.iter())
+    }
+
+    pub(crate) fn encode_jsonl(turns: &[Message]) -> String {
+        Self::join(Self::encode(turns))
+    }
+
     pub fn write_to(&self, path: &Path) -> io::Result<()> {
+        Self::append_jsonl(path, &self.to_jsonl())
+    }
+
+    pub(crate) fn append_jsonl(path: &Path, jsonl: &str) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -201,7 +215,7 @@ impl RavenArchive {
             .create(true)
             .append(true)
             .open(path)?;
-        file.write_all(self.to_jsonl().as_bytes())
+        file.write_all(jsonl.as_bytes())
     }
 }
 

@@ -3805,10 +3805,10 @@ impl Agent {
         if archived.is_empty() {
             return None;
         }
-        let archive = RavenArchive::from_turns(archived);
+        let archive = RavenArchive::encode_jsonl(archived);
         let reference = match self.context_artifact_store().store(
             crate::session::ContextArtifactKind::CompactedHistory,
-            &archive.to_jsonl(),
+            &archive,
         ) {
             Ok(artifact) => Some(artifact.reference),
             Err(error) => {
@@ -3818,7 +3818,7 @@ impl Agent {
         };
         // Keep the legacy aggregate archive for host recovery compatibility.
         let path = self.workspace_root.join(".rx4").join("raven.jsonl");
-        if let Err(error) = archive.write_to(&path) {
+        if let Err(error) = RavenArchive::append_jsonl(&path, &archive) {
             warn!("failed to write raven archive: {error}");
         }
         reference
@@ -5339,6 +5339,12 @@ mod tests {
             .find(|artifact| artifact.kind == crate::session::ContextArtifactKind::CompactedHistory)
             .cloned()
             .expect("compaction should record a retrievable artifact");
+        assert_eq!(artifact.bytes, on_disk.len());
+        let archived: Vec<Message> = on_disk
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(archived, session[1..=artifact.lines]);
         assert!(agent
             .session
             .read()
