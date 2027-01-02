@@ -6,7 +6,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::fmt;
+use std::fmt::{self, Write};
 
 /// How aggressively to parse an edit script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,45 +235,29 @@ pub fn tag_for(content: &str) -> String {
 /// Format a tagged, numbered read. Elided ranges are not in [`TaggedRead::visible`].
 pub fn format_read(path: &str, content: &str, opts: ReadOptions) -> TaggedRead {
     let tag = tag_for(content);
-    let lines: Vec<&str> = content.lines().collect();
-    let n = lines.len();
+    let n = content.bytes().filter(|&b| b == b'\n').count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'));
     let mut out = format!("[{path}#{tag}]\n");
     let start = opts.offset.min(n);
     let remaining = n.saturating_sub(start);
     let (head, tail) = clamp_head_tail(opts.head, opts.tail, opts.max_visible);
-    let (visible, show): (VisibleSet, Vec<usize>) = match opts.max_visible {
+    let visible = match opts.max_visible {
         Some(max) if remaining > max && head + tail < remaining => {
-            let head = head.min(remaining);
-            let tail = tail.min(remaining.saturating_sub(head));
-            let head_end = start + head;
-            let tail_start = n - tail + 1;
-            let mut vis = BTreeSet::new();
-            let mut order = Vec::new();
-            for i in (start + 1)..=head_end {
-                vis.insert(i);
-                order.push(i);
-            }
-            for i in tail_start..=n {
-                vis.insert(i);
-                order.push(i);
-            }
-            (VisibleSet::from_lines(vis), order)
+            VisibleSet::from_lines((start + 1..=start + head).chain(n - tail + 1..=n))
         }
-        _ if start == 0 => (VisibleSet::all_lines(), (1..=n).collect()),
-        _ => (
-            VisibleSet::from_lines((start + 1)..=n),
-            ((start + 1)..=n).collect(),
-        ),
+        _ if start == 0 => VisibleSet::all_lines(),
+        _ => VisibleSet::from_lines(start + 1..=n),
     };
 
+    let mut lines = content.lines();
     let mut last = 0usize;
-    for i in &show {
-        if *i > last + 1 {
+    for i in visible.line_numbers(n) {
+        if i > last + 1 {
             out.push_str(&format!("... [elided {}-{}] ...\n", last + 1, i - 1));
         }
-        let text = lines[*i - 1];
-        out.push_str(&format!("{i}:{text}\n"));
-        last = *i;
+        let text = lines.nth(i - last - 1).expect("visible line exists");
+        writeln!(out, "{i}:{text}").expect("writing to a String cannot fail");
+        last = i;
     }
     if n == 0 {
         out.push_str("(empty file)\n");
