@@ -73,7 +73,9 @@ error. Some model families get a sloppy parse fallback after strict parse fails.
 
 `read` accepts `"hashline": true`. When set, `limit` is the max visible line
 count; `head`/`tail` are derived from `limit` only so they cannot exceed it.
-`offset` is ignored on hashline reads (it remains the start line for plain reads).
+`offset` is zero-based for both plain and hashline reads. To edit line 354 after
+reading another page, read the file again with `hashline=true`, `force=true`
+and `offset=353`. Include the full edit range in that page and use its tag.
 
 `hashline_edit` applies a script against the visibility recorded by the last
 hashline `read` of that path whose tag still matches. Without a prior hashline

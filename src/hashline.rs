@@ -212,7 +212,11 @@ impl fmt::Display for HashlineError {
                 write!(f, "stale tag: expected {expected}, file is {actual}. Call read with hashline=true and use the tag from [path#TAG].")
             }
             Self::UnseenLine { line } => write!(f, "unseen line {line}"),
-            Self::ElidedLine { line } => write!(f, "elided line {line}"),
+            Self::ElidedLine { line } => write!(
+                f,
+                "elided line {line}: only the latest tagged read of this file counts. Reread with hashline=true, force=true, offset={} and include the full edit range. Use the returned tag.",
+                line.saturating_sub(1)
+            ),
             Self::Noop => write!(f, "no-op edit"),
             Self::Parse(m) => write!(f, "parse error: {m}"),
             Self::Ambiguous(m) => write!(f, "ambiguous edit: {m}"),

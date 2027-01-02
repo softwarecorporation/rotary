@@ -165,7 +165,7 @@ pub fn register_builtin_tools(registry: &ToolRegistry) {
         ),
         (
             "hashline_edit",
-            "Call read with hashline=true first. Copy the path and TAG from [path#TAG], never from grep. Replace one line with `PUT 2: text`, delete with `CUT 2-4`. For multiline text leave the header alone on its line: `PUT 2-4:\nfirst\nsecond`. Operations use current line numbers. Reread after edits. Unseen lines and no-ops are rejected.",
+            "Call read with hashline=true first. Only lines shown by the latest tagged read of this file are editable, even if the tag is unchanged. Copy the path and TAG from [path#TAG], never from grep. Replace one line with `PUT 2: text`, delete with `CUT 2-4`. For multiline text leave the header alone on its line: `PUT 2-4:\nfirst\nsecond`. Operations use current line numbers. Reread after edits. No-ops are rejected.",
             r#"{"type":"object","properties":{"path":{"type":"string"},"tag":{"type":"string"},"script":{"type":"string"},"family":{"type":"string"}},"required":["path","tag","script"]}"#,
             fs::exec_hashline_edit,
             ToolEffect::Write,
@@ -1249,10 +1249,27 @@ mod tests {
             .split(']')
             .next()
             .unwrap();
-        let args = format!(r#"{{"path":"big.txt","tag":"{tag}","script":"PUT 10: nope\n"}}"#);
-        let edit = fs::exec_hashline_edit(ctx, args).await;
+        let args = format!(r#"{{"path":"big.txt","tag":"{tag}","script":"PUT 10: changed\n"}}"#);
+        let edit = fs::exec_hashline_edit(ctx.clone(), args.clone()).await;
         assert!(edit.is_error, "{}", edit.content);
         assert!(edit.content.contains("elided"), "{}", edit.content);
+        assert!(edit.content.contains("offset=9"), "{}", edit.content);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("big.txt")).unwrap(),
+            content
+        );
+        let page = fs::exec_read(
+            ctx.clone(),
+            r#"{"path":"big.txt","hashline":true,"offset":9,"limit":6,"force":true}"#.to_string(),
+        )
+        .await;
+        assert!(page.content.contains("10:L10"), "{}", page.content);
+        let edit = fs::exec_hashline_edit(ctx, args).await;
+        assert!(!edit.is_error, "{}", edit.content);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("big.txt")).unwrap(),
+            content.replace("L10", "changed")
+        );
     }
 
     struct CompleteSubtaskFixture {
